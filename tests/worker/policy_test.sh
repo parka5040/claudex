@@ -80,11 +80,11 @@ out=$(w CLAUDEX_MAX_PARALLEL=0 "$W" config 2>&1);    check "bad parallel" "$?" "
 out=$(w CLAUDEX_WORKER_MODE=yolo "$W" config 2>&1);  check "yolo can't be a default" "$?" "2"
 out=$(w CLAUDEX_ADVERSARY_MODEL='gpt-6-astra@ultra; rm -rf /' "$W" config 2>&1); check "bad adversary model" "$?" "2"
 out=$(w CLAUDEX_DEFAULT_WORKER=terra "$W" config); check "terra default worker accepted" "$?" "0"
-for model in gpt-luna gpt-terra gpt-sol gpt-astra gpt-7.2-sol@xhigh gpt-6.1-terra gpt-5.6-terra; do
+for model in gpt-luna gpt-terra gpt-sol gpt-astra gpt-7.2-sol@xhigh gpt-6.1-terra gpt-5.6-terra gpt-astra@persistent gpt-6.3-astra@ultra; do
     w CLAUDEX_ADVERSARY_MODEL="$model" "$W" config >/dev/null 2>&1
     check "valid adversary $model" "$?" "0"
 done
-for model in gpt-solar gpt-7.1.2-sol gpt--sol gpt-7-pluto@high gpt-sol@turbo; do
+for model in gpt-solar gpt-7.1.2-sol gpt--sol gpt-7-pluto@high gpt-sol@turbo gpt-astra@Persistent gpt-astra@disabled; do
     w CLAUDEX_ADVERSARY_MODEL="$model" "$W" config >/dev/null 2>&1
     check "invalid adversary $model" "$?" "2"
 done
@@ -180,6 +180,9 @@ reset
 echo "attack this" | w CLAUDEX_ADVERSARY_MODEL=gpt-sol@max "$W" run adversary >/dev/null
 contains "adversary can be gpt-6-sol" "$(cat "$TMP/stub.log")" "[gpt-sol@max]"
 reset
+echo "attack this" | w CLAUDEX_ADVERSARY_MODEL=gpt-astra@persistent "$W" run adversary >/dev/null
+contains "persistent adversary model is forwarded" "$(cat "$TMP/stub.log")" "[--model] [gpt-astra@persistent]"
+reset
 echo "attack this" | w CLAUDEX_ADVERSARY_MODEL=gpt-5.6-sol "$W" run adversary >/dev/null
 contains "superseded adversary slug still runs" "$(cat "$TMP/stub.log")" "[gpt-5.6-sol@high]"
 reset
@@ -193,6 +196,10 @@ contains "terra tier reaches proxy as terra" "$(cat "$TMP/stub.log")" "[--model]
 reset
 echo "task" | w CLAUDEX_TIERS=luna,terra "$W" run terra --effort xhigh >/dev/null
 contains "terra explicit effort is forwarded" "$(cat "$TMP/stub.log")" "[--model] [gpt-terra@xhigh]"
+reset
+echo "task" | w "$W" run astra --effort persistent >/dev/null
+contains "persistent effort is forwarded" "$(cat "$TMP/stub.log")" "[--model] [gpt-astra@persistent]"
+echo "task" | w "$W" run astra --effort disabled >/dev/null 2>&1; check "wire-only effort name is refused" "$?" "2"
 reset
 echo "x" | w "$W" run adversary --mode edit >/dev/null 2>&1; check "adversary refuses edit mode" "$?" "2"
 reset

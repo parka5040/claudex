@@ -127,7 +127,7 @@ request_count() { if [[ -f "$TMP/requests" ]]; then wc -l < "$TMP/requests" | tr
 
 printf '  step streams fixture events and changes only model and stream\n'
 expected_count=0
-for variant in 'sol gpt-sol' 'sol:xhigh gpt-sol@xhigh' 'terra gpt-terra'; do
+for variant in 'sol gpt-sol' 'sol:xhigh gpt-sol@xhigh' 'terra gpt-terra' 'astra:persistent gpt-astra@persistent'; do
     tier=${variant%% *} model=${variant#* }
     args=("${tier%%:*}")
     [[ "$tier" != *:* ]] || args+=(--effort "${tier#*:}")
@@ -144,7 +144,7 @@ PY
 )
     check "step $tier request" "$last" "$(jq -cS --arg model "$model" '.model=$model | .stream=true' <<< "$request")"
 done
-check 'three requests reached proxy' "$(request_count)" 3
+check 'four requests reached proxy' "$(request_count)" 4
 
 printf '  step refuses policy failures before sending a request\n'
 start_error=$(printf 'brief\n' | w CLAUDEX=off "$W" start sol 2>&1); start_rc=$?
@@ -155,7 +155,10 @@ start_error=$(printf 'brief\n' | w CLAUDEX_TIERS=luna "$W" start sol 2>&1); star
 step_error=$(printf '%s\n' "$request" | w CLAUDEX_TIERS=luna "$W" step sol 2>&1); step_rc=$?
 check 'disabled tier exit matches start' "$step_rc" "$start_rc"
 check 'disabled tier message matches start' "$step_error" "$start_error"
-check 'no denied request sent' "$(request_count)" 3
+check 'no denied request sent' "$(request_count)" 4
+step_error=$(printf '%s\n' "$request" | w "$W" step sol --effort disabled 2>&1); step_rc=$?
+check 'wire-only effort name refused by step' "$step_rc" 2
+check 'refused effort sent no request' "$(request_count)" 4
 
 printf '  step reports HTTP and input errors\n'
 : > "$TMP/reject"
@@ -178,7 +181,7 @@ python3 -c 'import sys; sys.stdout.buffer.write(b" " * (32 * 1024 * 1024 + 1))' 
 out=$(w "$W" step sol < "$TMP/large.json" 2>&1); rc=$?
 check 'over 32 MiB exit' "$rc" 2
 contains 'over 32 MiB message' "$out" 'request too large'
-check 'invalid input never reaches proxy' "$(request_count)" 5
+check 'invalid input never reaches proxy' "$(request_count)" 6
 check 'step creates no job registry' "$([[ -d "$TMP/state/jobs" ]] && printf yes || printf no)" no
 
 printf '  TERM cleans up a step while the proxy holds its response open\n'

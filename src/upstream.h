@@ -24,6 +24,7 @@ typedef struct {
 typedef struct {
     long  status;             /* HTTP status, 0 if the request never got a response */
     buf_t err_body;           /* response body when status != 200 (capped) */
+    int   err_truncated;      /* not all error body bytes were retained */
     char  used_pct[16];       /* x-codex-primary-used-percent */
     char  active_limit[32];   /* x-codex-active-limit */
     char  transport_err[256]; /* libcurl error text when status == 0 */

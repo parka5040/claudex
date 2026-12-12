@@ -20,7 +20,7 @@ re-read here.
 
 - Path is always `"/responses"`, method `POST`: `codex-api/src/endpoint/responses.rs` `ResponsesClient::stream_encoded` (`Method::POST, "/responses"`).
 - Only wire API left is Responses: `model-provider-info/src/lib.rs` `enum WireApi { Responses }` (`wire_api = "chat"` is a hard error).
-- Other backend routes on the same base: `/models?client_version=…` (`model-provider/src/models_endpoint.rs`), `/memories/trace_summarize`, `/realtime/calls` (`core/src/client.rs` consts). claudex fetches `/models` with the installed CLI's version when known, otherwise `0.163.0` (also the fallback for an invalid version).
+- Other backend routes on the same base: `/models?client_version=…` (`model-provider/src/models_endpoint.rs`), `/memories/trace_summarize`, `/realtime/calls` (`core/src/client.rs` consts). claudex fetches `/models` with the installed CLI's version when known, otherwise `0.177.3` (also used when the value is longer than 32 characters or contains anything other than digits and dots; the proxy does not check the dotted structure further). The backend filters the catalog by this version.
 
 ### SSE vs WebSocket
 - Transport selection: `core/src/client.rs` `ModelClientSession::stream`. If `responses_websocket_enabled()` (provider `supports_websockets` = true for the built-in OpenAI provider, and session flag `disable_websockets` not set) it tries WebSocket first; otherwise, or on `WebsocketStreamOutcome::FallbackToHttp`, it calls `stream_responses_api` (HTTPS + SSE).
@@ -110,6 +110,15 @@ The remaining fields below retain the older source observations.
 `reasoning` (`struct Reasoning`): `effort` (skip if none) = requested effort or `model_info.default_reasoning_level`, passed through `resolve_reasoning_effort`; `summary` (skip if none) = `auto|concise|detailed`, sent only if `supports_reasoning_summary_parameter && summary != None` (`config_types::ReasoningSummary`; catalog `default_reasoning_summary: "none"` for all current models, so by default the CLI sends no `summary`); `context` = `"all_turns"` only on lite (`enum ReasoningContext {auto,current_turn,all_turns}`).
 
 `reasoning.effort` wire strings (`protocol/src/openai_models.rs` `enum ReasoningEffort::as_str`): `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent`, plus `Custom(String)` passthrough. Per-model supported sets (bundled catalog): gpt-6-astra / gpt-5.6-sol / gpt-5.6-terra: `low, medium, high, xhigh, max, ultra`; gpt-5.6-luna: `low, medium, high, xhigh, max`; gpt-5.5 / gpt-5.4: `low, medium, high, xhigh`. Defaults: astra/sol `low`, terra/luna/5.5/5.4 `medium`. `none`/`minimal` are in the enum but in no current model's supported list. Note `ultra` doubles as the multi-agent trigger in the CLI (`multi_agent_reasoning_effort`); Bedrock strips it.
+
+0.177.3 note (verified live 2026-12-11): the spellings above are the client enum's; two of them are
+not wire values. Codex 0.177.3 sends `ultra` as the model's `multi_agent_reasoning_effort` (else
+`max`) and also enables its proactive multi-agent mode; it sends `persistent` as `"disabled"` and
+also adds a persistent-mode developer message and a 24 h deadline
+(`protocol/src/openai_models/reasoning_effort.rs`, `core/src/session/step_context.rs`). The backend
+rejects the strings `"ultra"` and `"persistent"` with HTTP 400. claudex sends `max` for `ultra`, and
+`disabled` for `persistent` on models whose catalog entry offers it (else `max`), without Codex's
+persistent-mode prompt; `disabled` alone is not Codex's persistent mode.
 
 Context: `context_window` 272000 (astra, 5.6-*, 5.5, 5.4), `max_context_window` 872000 (astra/5.6), auto-compact at 90%.
 

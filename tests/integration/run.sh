@@ -149,7 +149,17 @@ check "GET unknown path" "$(curl -sS -m 2 -o /dev/null -w '%{http_code}' "$PX/")
 out=$(post /v1/messages/count_tokens "$MSG_NOSTREAM");              check "count_tokens status" "$(status)" "200"
 check "count_tokens positive" "$(jq -r '.input_tokens > 0' <<<"$out")" "true"
 check "models list" "$(curl -sS -m 2 "$PX/v1/models" | jq -r '.data | map(.id) | join(",")')" \
-    "gpt-6-luna,gpt-6.2-sol,gpt-6.2-astra,gpt-6.1-terra"
+    "gpt-6-luna,gpt-6.2-sol,gpt-6.3-astra,gpt-6.1-terra"
+
+echo "  effort names map to values the backend accepts"
+set_mode text
+post /v1/messages '{"model":"gpt-astra@persistent","max_tokens":100,"stream":true,"messages":[{"role":"user","content":"hi"}]}' >/dev/null
+check "persistent status" "$(status)" "200"
+check "persistent upstream model" "$(jq -r '.body | fromjson | .model' <<<"$(last_req)")" "gpt-6.3-astra"
+check "persistent sent as disabled" "$(jq -r '.body | fromjson | .reasoning.effort' <<<"$(last_req)")" "disabled"
+post /v1/messages '{"model":"gpt-sol@ultra","max_tokens":100,"stream":true,"messages":[{"role":"user","content":"hi"}]}' >/dev/null
+check "ultra status" "$(status)" "200"
+check "ultra sent as max" "$(jq -r '.body | fromjson | .reasoning.effort' <<<"$(last_req)")" "max"
 
 echo "  concurrent requests"
 set_mode slow
@@ -165,6 +175,11 @@ echo "  secrets never reach the log; proxy survived"
 absent "token absent from proxy log" "$(cat "$TMP/proxy.log")" "$FAKE_TOKEN"
 absent "no sanitizer reports" "$(cat "$TMP/proxy.log")" "Sanitizer"
 contains "log has metadata lines" "$(cat "$TMP/proxy.log")" "model=gpt-6.2-sol"
+contains "log names persistent and its wire value" "$(cat "$TMP/proxy.log")" "effort=persistent wire=disabled"
+contains "log names ultra and its wire value" "$(cat "$TMP/proxy.log")" "effort=ultra wire=max"
+high_effort_lines=$(grep ' effort=high ' "$TMP/proxy.log")
+if [[ -n "$high_effort_lines" ]]; then ok; else bad "log has no effort=high lines"; fi
+absent "no wire field when the values match" "$high_effort_lines" "wire="
 contains "log surfaces rate-limit header" "$(cat "$TMP/proxy.log")" "used_pct=42"
 if kill -0 "$PX_PID" 2>/dev/null; then ok; else bad "proxy died during the run"; fi
 

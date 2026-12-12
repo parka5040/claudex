@@ -134,8 +134,8 @@ check "proxy now up" "$(health | jq -r .service)" "claudex-proxy"
 check "proxy instance matches the launcher's record" "$(health | jq -r .instance)" "$(cat "$TMP/state/instance" 2>/dev/null)"
 check "instance file is private" "$(stat -c %a "$TMP/state/instance" 2>/dev/null)" "600"
 contains "fallback lineup on healthz" "$(health)" '"sol":"gpt-6.2-sol"'
-contains "status prints model mapping" "$(w "$W" status)" "models: luna=gpt-6-luna sol=gpt-6.2-sol astra=gpt-6.2-astra terra=gpt-6.1-terra (fallback)"
-contains "SessionStart policy includes model mapping" "$(w "$W" policy-line)" "models: luna=gpt-6-luna sol=gpt-6.2-sol astra=gpt-6.2-astra terra=gpt-6.1-terra (fallback)"
+contains "status prints model mapping" "$(w "$W" status)" "models: luna=gpt-6-luna sol=gpt-6.2-sol astra=gpt-6.3-astra terra=gpt-6.1-terra (fallback)"
+contains "SessionStart policy includes model mapping" "$(w "$W" policy-line)" "models: luna=gpt-6-luna sol=gpt-6.2-sol astra=gpt-6.3-astra terra=gpt-6.1-terra (fallback)"
 check "status JSON has models" "$(w "$W" status --json | jq -r '.models.sol')" "gpt-6.2-sol"
 check "installed CLI version passed to proxy" "$(< "$TMP/versions")" "0.163.0"
 pid1=$(health | jq -r .pid)
@@ -273,12 +273,26 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(200, fixture, 'application/json')
 
     def do_POST(self):
-        data = self.rfile.read(int(self.headers['content-length']))
-        model = json.loads(data)['model']
+        body = json.loads(self.rfile.read(int(self.headers['content-length'])))
+        model = body['model']
+        effort = (body.get('reasoning') or {}).get('effort', '')
         with log.open('a') as f:
-            f.write('POST model=' + model + '\n')
+            f.write('POST model=' + model + ' effort=' + effort + '\n')
         if model == 'gpt-6.1-sol':
             self.respond(400, b'{"error":{"message":"The gpt-6.1-sol model is not supported"}}', 'application/json')
+        elif model == 'gpt-6.3-astra' and effort == 'low':
+            # The prefix contains the misleading message, but the full JSON exceeds the proxy cap.
+            payload = json.dumps({'error': {
+                'message': 'reasoning.effort low is not supported with gpt-6.3-astra',
+                'param': 'reasoning.effort',
+                'padding': 'x' * (72 * 1024),
+            }}).encode()
+            self.respond(400, payload, 'application/json')
+        elif model == 'gpt-6.3-astra' and effort in ('max', 'xhigh', 'high', 'medium'):
+            # Each message names the slug and says "not supported"; only param differs.
+            param = {'max': '"reasoning.effort"', 'xhigh': '7', 'high': '"model\\u0000x"', 'medium': '"model"'}[effort]
+            self.respond(400, ('{"error":{"message":"reasoning.effort ' + effort + ' is not supported with gpt-6.3-astra",'
+                               '"type":"invalid_request_error","param":' + param + ',"code":"invalid_value"}}').encode(), 'application/json')
         else:
             self.respond(200, b'event: response.completed\ndata: {"type":"response.completed","response":{"id":"r","output":[],"usage":{"input_tokens":1,"output_tokens":1}}}\n\n', 'text/event-stream')
 
@@ -327,6 +341,67 @@ check "rejected sol now resolves to next lower served version" "$(curl -fsS -m 1
 code=$(curl -sS -m 5 -o "$TMP/model_response" -w '%{http_code}' -H 'content-type: application/json' --data "$request" "$MODEL_URL/v1/messages")
 check "caller retry uses the replacement" "$code" 200
 contains "retry sent listed replacement, not guessed slug" "$(< "$TMP/model_backend.log")" 'POST model=gpt-6-sol'
+cleanup_children "$MODEL_PROXY_PID" "$MODEL_BACKEND_PID"
+MODEL_PROXY_PID= MODEL_BACKEND_PID=
+DEF_BACKEND_PORT=$(free_port) || fail_setup "cannot select default-version backend port"
+DEF_PROXY_PORT=$(free_port) || fail_setup "cannot select default-version proxy port"
+[[ -n "$DEF_BACKEND_PORT" && -n "$DEF_PROXY_PORT" && "$DEF_BACKEND_PORT" != "$DEF_PROXY_PORT" ]] || fail_setup "default-version ports overlap"
+: > "$TMP/model_backend.log"
+python3 "$TMP/model_backend.py" "$DEF_BACKEND_PORT" "$ROOT/tests/fixtures/models-2026-12-11.json" "$TMP/model_backend.log" & MODEL_BACKEND_PID=$!
+for _ in $(seq 50); do
+    curl -fsS -m 1 "http://127.0.0.1:$DEF_BACKEND_PORT/backend-api/codex/models?client_version=probe" >/dev/null 2>&1 && break
+    sleep 0.1
+done
+child_is_running "$MODEL_BACKEND_PID" || fail_setup "default-version backend did not start"
+: > "$TMP/model_backend.log"
+env -u CLAUDEX_CODEX_VERSION ASAN_OPTIONS=detect_leaks=0 CLAUDEX_INSTANCE=defaultversion \
+    CLAUDEX_TEST_UPSTREAM="http://127.0.0.1:$DEF_BACKEND_PORT/backend-api/codex/responses" \
+    "$ROOT/build/claudex-proxy-test" --port "$DEF_PROXY_PORT" --auth-file "$TMP/.codex/auth.json" \
+    > "$TMP/default_proxy.log" 2>&1 & MODEL_PROXY_PID=$!
+DEF_URL="http://127.0.0.1:$DEF_PROXY_PORT"
+source=
+for _ in $(seq 50); do
+    source=$(curl -fsS -m 1 "$DEF_URL/healthz" 2>/dev/null | jq -r '.models.source // empty')
+    [ "$source" = backend ] && break
+    sleep 0.1
+done
+[[ "$source" == backend ]] || fail_setup "default-version proxy did not load the 2026-12-11 fixture"
+[[ "$(curl -fsS -m 1 "$DEF_URL/healthz" | jq -r '.instance // empty')" == defaultversion ]] || fail_setup "default-version proxy does not own its port"
+contains "without an installed CLI the fetch uses the default Codex version" "$(< "$TMP/model_backend.log")" \
+    'GET /backend-api/codex/models?client_version=0.177.3 originator=claude-code'
+check "backend astra is 6.3" "$(curl -fsS -m 1 "$DEF_URL/healthz" | jq -r '.models.astra')" gpt-6.3-astra
+post_def() { curl -sS -m 5 -o "$TMP/model_response" -w '%{http_code}' -H 'content-type: application/json' \
+    --data "{\"model\":\"$1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" "$DEF_URL/v1/messages"; }
+check "persistent request accepted" "$(post_def gpt-astra@persistent)" 200
+contains "backend catalog: persistent reaches the backend as disabled" "$(< "$TMP/model_backend.log")" 'POST model=gpt-6.3-astra effort=disabled'
+: > "$TMP/model_backend.log"
+check "effort-specific 400 is returned" "$(post_def gpt-astra@ultra)" 400
+contains "ultra sent as max to 6.3 Astra" "$(< "$TMP/model_backend.log")" 'POST model=gpt-6.3-astra effort=max'
+contains "effort-specific 400 relays the max message" "$(< "$TMP/model_response")" 'reasoning.effort max is not supported'
+check "effort-specific 400 does not reject the model" "$(curl -fsS -m 1 "$DEF_URL/healthz" | jq -r '.models.astra')" gpt-6.3-astra
+: > "$TMP/model_backend.log"
+check "non-string param 400 is returned" "$(post_def gpt-astra@xhigh)" 400
+contains "xhigh sent to 6.3 Astra" "$(< "$TMP/model_backend.log")" 'POST model=gpt-6.3-astra effort=xhigh'
+contains "non-string param 400 relays the xhigh message" "$(< "$TMP/model_response")" 'reasoning.effort xhigh is not supported'
+check "non-string param does not reject the model" "$(curl -fsS -m 1 "$DEF_URL/healthz" | jq -r '.models.astra')" gpt-6.3-astra
+: > "$TMP/model_backend.log"
+check "NUL-suffixed model param 400 is returned" "$(post_def gpt-astra@high)" 400
+contains "high sent to 6.3 Astra" "$(< "$TMP/model_backend.log")" 'POST model=gpt-6.3-astra effort=high'
+contains "NUL-suffixed model param 400 relays the high message" "$(< "$TMP/model_response")" 'reasoning.effort high is not supported'
+check "NUL-suffixed model param does not reject the model" "$(curl -fsS -m 1 "$DEF_URL/healthz" | jq -r '.models.astra')" gpt-6.3-astra
+: > "$TMP/model_backend.log"
+check "oversized effort-specific 400 is returned" "$(post_def gpt-astra@low)" 400
+contains "low sent to 6.3 Astra" "$(< "$TMP/model_backend.log")" 'POST model=gpt-6.3-astra effort=low'
+contains "oversized 400 relays the low message from its prefix" "$(< "$TMP/model_response")" 'reasoning.effort low is not supported'
+check "oversized effort-specific 400 does not reject the model" "$(curl -fsS -m 1 "$DEF_URL/healthz" | jq -r '.models.astra')" gpt-6.3-astra
+: > "$TMP/model_backend.log"
+check "next request still uses the model" "$(post_def gpt-astra@persistent)" 200
+contains "same slug after the effort errors" "$(< "$TMP/model_backend.log")" 'POST model=gpt-6.3-astra effort=disabled'
+: > "$TMP/model_backend.log"
+check "param model 400 is returned" "$(post_def gpt-astra@medium)" 400
+contains "medium sent to 6.3 Astra" "$(< "$TMP/model_backend.log")" 'POST model=gpt-6.3-astra effort=medium'
+contains "param model 400 relays the medium message" "$(< "$TMP/model_response")" 'reasoning.effort medium is not supported'
+check "param exactly model still rejects the slug" "$(curl -fsS -m 1 "$DEF_URL/healthz" | jq -r '.models.astra')" gpt-6.2-astra
 cleanup_children "$MODEL_PROXY_PID" "$MODEL_BACKEND_PID"
 MODEL_PROXY_PID= MODEL_BACKEND_PID=
 

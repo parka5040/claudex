@@ -382,7 +382,9 @@ int translate_request(const char *json, size_t len, xlate_req_t *out, char *err,
     else if (!yyjson_is_arr(messages)) rc = fail(err, errlen, 400, "messages: field required");
     if (rc) { yyjson_doc_free(src); return rc; }
 
-    const char *body_effort = yyjson_get_str(yyjson_obj_get(yyjson_obj_get(root, "output_config"), "effort"));
+    yyjson_val *effort_value = yyjson_obj_get(yyjson_obj_get(root, "output_config"), "effort");
+    const char *body_effort = yyjson_get_str(effort_value);
+    if (body_effort && yyjson_get_len(effort_value) != strlen(body_effort)) body_effort = NULL;
     int mrc = model_resolve(model, body_effort, &out->sel);
     if (mrc == MODEL_E_UNKNOWN) {
         buf_t names; buf_init(&names);
@@ -393,7 +395,7 @@ int translate_request(const char *json, size_t len, xlate_req_t *out, char *err,
         rc = fail(err, errlen, 404, "model: %.80s is not a claudex tier (available: %s)", model, names.data ? names.data : "");
         buf_free(&names);
     } else if (mrc == MODEL_E_BAD_EFFORT) {
-        rc = fail(err, errlen, 400, "model: %.80s has an invalid @effort suffix (use low, medium, high, xhigh, max or ultra)", model);
+        rc = fail(err, errlen, 400, "model: %.80s has an invalid @effort suffix (use low, medium, high, xhigh, max, ultra or persistent)", model);
     } else if (mrc == MODEL_E_UNAVAILABLE) {
         rc = fail(err, errlen, 529, "no usable %s model; retry after the model list refreshes", out->sel.family);
     }
@@ -434,7 +436,7 @@ int translate_request(const char *json, size_t len, xlate_req_t *out, char *err,
     add_tool_choice(d, up, yyjson_obj_get(root, "tool_choice"), tools);
 
     mval *reasoning = yyjson_mut_obj(d);
-    yyjson_mut_obj_add_str(d, reasoning, "effort", out->sel.effort);
+    yyjson_mut_obj_add_str(d, reasoning, "effort", out->sel.wire_effort);
     yyjson_mut_obj_add_str(d, reasoning, "summary", "auto");
     yyjson_mut_obj_add_val(d, up, "reasoning", reasoning);
 

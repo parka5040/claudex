@@ -14,8 +14,16 @@
 enum { LUNA, SOL, ASTRA, TERRA, FAMILIES };
 static const char *const NAMES[] = { "luna", "sol", "astra", "terra" };
 static const char *const DEFAULTS[] = { "low", "high", "xhigh", "medium" };
-static const char *const FALLBACK[] = { "gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra" };
-static const char *const EFFORTS[] = { "low", "medium", "high", "xhigh", "max", "ultra" };
+static const char *const FALLBACK[] = { "gpt-6-luna", "gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.1-terra" };
+static const char *const EFFORTS[] = { "low", "medium", "high", "xhigh", "max", "ultra", "persistent" };
+/* Fallback-mode slugs that offer the persistent effort. */
+static const char *const FALLBACK_PERSISTENT[] = { "gpt-6.3-astra" };
+
+static int fallback_persistent(const char *slug) {
+    for (size_t i = 0; i < sizeof FALLBACK_PERSISTENT / sizeof FALLBACK_PERSISTENT[0]; i++)
+        if (!strcmp(slug, FALLBACK_PERSISTENT[i])) return 1;
+    return 0;
+}
 
 /* Accepted as names, never resolved to; retirement outranks the generation rule. */
 static const char *const RETIRED[] = { "gpt-5.6-terra" };
@@ -29,6 +37,7 @@ static int retired_slug(const char *slug) {
 typedef struct {
     char slug[MODEL_SLUG_MAX];
     int family, major, minor;
+    int persistent;
 } row_t;
 typedef struct {
     row_t rows[MAX_MODELS];
@@ -71,6 +80,17 @@ static int parse_slug(const char *slug, size_t len, row_t *out) {
     return -1;
 }
 
+/* An entry offers persistent when supported_reasoning_levels holds {"effort":"persistent"}. */
+static int offers_persistent(yyjson_val *item) {
+    yyjson_val *levels = yyjson_obj_get(item, "supported_reasoning_levels");
+    if (!yyjson_is_arr(levels)) return 0;
+    yyjson_val *level;
+    yyjson_arr_iter it = yyjson_arr_iter_with(levels);
+    while ((level = yyjson_arr_iter_next(&it)))
+        if (yyjson_equals_str(yyjson_obj_get(level, "effort"), "persistent")) return 1;
+    return 0;
+}
+
 int models_catalog_load(const char *json, size_t len) {
     if (!json || !len || len > 4u * 1024u * 1024u) return -1;
     yyjson_doc *doc = yyjson_read(json, len, 0);
@@ -87,6 +107,7 @@ int models_catalog_load(const char *json, size_t len) {
         if (!visibility || strcmp(visibility, "list") || !yyjson_is_true(yyjson_obj_get(item, "supported_in_api")) || !slug) continue;
         row_t row;
         if (parse_slug(slug, yyjson_get_len(yyjson_obj_get(item, "slug")), &row) != 0 || retired_slug(row.slug)) continue;
+        row.persistent = offers_persistent(item);
         next->rows[next->count++] = row;
     }
     yyjson_doc_free(doc);
@@ -147,12 +168,16 @@ static void view_locked(models_view_t *out) {
     out->loaded_at = c ? c->loaded_at : 0;
     const char *sol = out->from_backend ? (best[SOL] ? best[SOL]->slug : NULL) :
                       (rejected(FALLBACK[SOL]) ? NULL : FALLBACK[SOL]);
+    int sol_persistent = out->from_backend ? (best[SOL] && best[SOL]->persistent) :
+                         (sol && fallback_persistent(sol));
     for (int i = LUNA; i < FAMILIES; i++) {
         out->current[i] = out->from_backend ? (best[i] && best[i]->major == newest) :
                           !rejected(FALLBACK[i]);
         const char *slug = out->current[i] ?
                            (out->from_backend ? best[i]->slug : FALLBACK[i]) : sol;
         if (slug) memcpy(out->family[i], slug, strlen(slug) + 1);
+        out->persistent[i] = !slug ? 0 : !out->current[i] ? sol_persistent :
+                             out->from_backend ? best[i]->persistent : fallback_persistent(slug);
     }
 }
 
@@ -181,6 +206,7 @@ static const char *effort_lookup(const char *s, size_t n) {
 
 int model_resolve(const char *requested, const char *body_effort, model_sel_t *out) {
     if (!requested || !out) return MODEL_E_UNKNOWN;
+    out->wire_effort = NULL;
     size_t n = strlen(requested);
     if (n >= 4 && !memcmp(requested + n - 4, "[1m]", 4)) n -= 4;
     int family = -1, remapped = 0;
@@ -207,8 +233,13 @@ int model_resolve(const char *requested, const char *body_effort, model_sel_t *o
     int resolved_family = v.current[family] ? family : SOL;
     if (!effort) effort = DEFAULTS[resolved_family];
     if (resolved_family == LUNA && !strcmp(effort, "ultra")) effort = "max";
+    /* The backend accepts neither name: Codex sends max-or-lower for ultra and "disabled" for persistent. */
+    const char *wire = effort;
+    if (!strcmp(effort, "ultra")) wire = "max";
+    else if (!strcmp(effort, "persistent")) wire = v.persistent[family] ? "disabled" : "max";
     memcpy(out->slug, v.family[family], MODEL_SLUG_MAX);
     out->effort = effort;
+    out->wire_effort = wire;
     out->remapped = remapped;
     return MODEL_OK;
 }

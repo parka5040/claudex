@@ -253,15 +253,18 @@ static void handle_messages(int fd, const server_cfg_t *cfg, const char *body, s
         send_error(fd, status, "ChatGPT login was rejected or has expired. Run `codex exec 'ok'` (or `codex login`) "
                                "so Codex refreshes it; claudex never refreshes tokens itself.", NULL);
     } else {
-        if (res.status == 400 && res.err_body.len) {
+        /* An incomplete body is not reliable evidence that the model was rejected. */
+        if (res.status == 400 && !res.err_truncated && res.err_body.len) {
             yyjson_doc *d = yyjson_read(res.err_body.data, res.err_body.len, 0);
             yyjson_val *root = d ? yyjson_doc_get_root(d) : NULL;
             yyjson_val *error = yyjson_obj_get(root, "error");
             const char *message = yyjson_get_str(yyjson_obj_get(error, "message"));
+            yyjson_val *param = yyjson_obj_get(error, "param");
             if (!message) message = yyjson_get_str(error);
             if (!message) message = yyjson_get_str(yyjson_obj_get(root, "detail"));
             if (!message && !d) message = res.err_body.data;
-            if (message && strstr(message, xr.sel.slug) && strstr(message, "not supported")) {
+            if (message && strstr(message, xr.sel.slug) && strstr(message, "not supported") &&
+                (!param || yyjson_equals_str(param, "model"))) {
                 models_mark_rejected(xr.sel.slug);
             }
             yyjson_doc_free(d);
@@ -277,8 +280,10 @@ static void handle_messages(int fd, const server_cfg_t *cfg, const char *body, s
         buf_free(&msg);
     }
 
-    log_line("id=%lu model=%s effort=%s%s stream=%d status=%d upstream=%ld ms=%lld in=%lld out=%lld cached=%lld used_pct=%s limit=%s%s",
-             rid, xr.sel.slug, xr.sel.effort, xr.sel.remapped ? " remapped=1" : "", x.stream, status, res.status,
+    int wire_differs = xr.sel.wire_effort && strcmp(xr.sel.effort, xr.sel.wire_effort);
+    log_line("id=%lu model=%s effort=%s%s%s%s stream=%d status=%d upstream=%ld ms=%lld in=%lld out=%lld cached=%lld used_pct=%s limit=%s%s",
+             rid, xr.sel.slug, xr.sel.effort, wire_differs ? " wire=" : "", wire_differs ? xr.sel.wire_effort : "",
+             xr.sel.remapped ? " remapped=1" : "", x.stream, status, res.status,
              now_ms() - t0, x.in_tokens, x.out_tokens, x.cached_tokens,
              res.used_pct[0] ? res.used_pct : "-", res.active_limit[0] ? res.active_limit : "-",
              x.client_gone ? " client_gone=1" : "");

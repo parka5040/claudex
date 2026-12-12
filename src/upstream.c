@@ -12,7 +12,7 @@
 #include <time.h>
 
 #define ERR_BODY_MAX (64u * 1024u)
-#define DEFAULT_CODEX_VERSION "0.163.0"
+#define DEFAULT_CODEX_VERSION "0.177.3"
 
 typedef struct {
     CURL            *curl;
@@ -39,9 +39,11 @@ static size_t on_body(char *ptr, size_t size, size_t nmemb, void *ud) {
             x->res->client_aborted = 1;
             return CURL_WRITEFUNC_ERROR;
         }
-    } else if (x->res->err_body.len < ERR_BODY_MAX) {
+    } else {
         size_t room = ERR_BODY_MAX - x->res->err_body.len;
-        buf_append(&x->res->err_body, ptr, n < room ? n : room);
+        size_t keep = n < room ? n : room;
+        if ((keep && buf_append(&x->res->err_body, ptr, keep) != 0) || keep < n)
+            x->res->err_truncated = 1;
     }
     return n;
 }

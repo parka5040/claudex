@@ -48,7 +48,7 @@ declare -A PATTERN=(
     [CLAUDEX_ADVERSARY]='^(on-request|plans|plans\+diffs|off)$'
     [CLAUDEX_TIERS]='^(luna|terra|sol|astra)(,(luna|terra|sol|astra))*$'
     [CLAUDEX_DEFAULT_WORKER]='^(luna|terra|sol|astra)$'
-    [CLAUDEX_ADVERSARY_MODEL]='^gpt-(([0-9]+(\.[0-9]+)?-)?(luna|terra|sol|astra))(@(low|medium|high|xhigh|max|ultra))?$'
+    [CLAUDEX_ADVERSARY_MODEL]='^gpt-(([0-9]+(\.[0-9]+)?-)?(luna|terra|sol|astra))(@(low|medium|high|xhigh|max|ultra|persistent))?$'
     [CLAUDEX_MAX_PARALLEL]='^([1-9]|1[0-6])$'
     [CLAUDEX_WORKER_MODE]='^(edit|read)$'   # yolo is per-call only, never a default
 )
@@ -349,7 +349,7 @@ preflight() {
     [[ -z "$WORK_RESUME" || "$WORK_RESUME" =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]] || die 2 "invalid session id"
     check_worker_tier "$WORK_TIER"
     [[ -n "$WORK_EFFORT" ]] || WORK_EFFORT=$(tier_default_effort "$WORK_GATE")
-    [[ "$WORK_EFFORT" =~ ^(low|medium|high|xhigh|max|ultra)$ ]] || die 2 "invalid effort '$WORK_EFFORT'"
+    [[ "$WORK_EFFORT" =~ ^(low|medium|high|xhigh|max|ultra|persistent)$ ]] || die 2 "invalid effort '$WORK_EFFORT'"
     WORK_MODEL="$WORK_SLUG@$WORK_EFFORT"
     [[ -n "$WORK_MODE" ]] || WORK_MODE="${CFG[CLAUDEX_WORKER_MODE]}"
     [[ "$WORK_MAX_TURNS" =~ ^[0-9]+$ ]] || die 2 "invalid --max-turns"
@@ -1088,7 +1088,7 @@ cmd_step() {
     done
     check_worker_tier "$tier"
     [[ "$WORK_TIER" != adversary ]] || die 2 "step requires luna, terra, sol or astra"
-    [[ -z "$WORK_EFFORT" || "$WORK_EFFORT" =~ ^(low|medium|high|xhigh|max|ultra)$ ]] || die 2 "invalid effort '$WORK_EFFORT'"
+    [[ -z "$WORK_EFFORT" || "$WORK_EFFORT" =~ ^(low|medium|high|xhigh|max|ultra|persistent)$ ]] || die 2 "invalid effort '$WORK_EFFORT'"
     local model=$WORK_SLUG
     [[ -z "$WORK_EFFORT" ]] || model+="@$WORK_EFFORT"
 

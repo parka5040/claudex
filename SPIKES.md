@@ -146,4 +146,21 @@ Director observations before the 0.4.0 changes:
 | claudex status line while a GPT agent runs | **`claudex: idle`** | n/a |
 
 After Tasks 1–3, the director verified on 2.1.302: `/tasks` showed `running · gpt-6-luna (low)` beside `running · Opus 5.5 (1M context)`, and the status line showed `claudex: 1 running` while the GPT agent ran.
-+
+
+## GPT-6.3 Astra and effort wire values (2026-12-11, codex-cli 0.177.1)
+
+Honest identity (`originator: claude-code`, claudex User-Agent), one-word prompts unless noted.
+
+| check | result |
+|---|---|
+| catalog at `client_version` 0.163.0 | no 6.2 or 6.3 models listed |
+| catalog at 0.174.0 | adds `gpt-6.2-sol`, `gpt-6.2-astra` |
+| catalog at 0.177.1 / 0.177.3 | adds `gpt-6.3-astra` (priority 1), the only model offering `persistent` |
+| `reasoning.effort: "ultra"` / `"persistent"` on 6.3 Astra, 6.2 Sol, 6 Luna | HTTP 400 `invalid_value` (supported: none, minimal, low, medium, high, xhigh, max) |
+| `"max"` / `"xhigh"` on 6.3 Astra | 200 |
+| `"disabled"` on 6.3 Astra, 6.2 Sol, 6.2 Astra | 200; the model still reasons (56 reasoning tokens at `low`, 88 at `disabled`, same prompt) |
+
+Codex `rust-v0.177.3` `ModelInfo::resolve_reasoning_effort` sends `ultra` as the model's
+`multi_agent_reasoning_effort` (else `max`) and `persistent` as `"disabled"`; Codex also adds a
+persistent-mode developer message and a 24 h deadline. claudex 0.6.0 sends `max` for `ultra` and
+`disabled` for `persistent` (offering models only), without Codex's persistent prompt.

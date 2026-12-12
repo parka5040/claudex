@@ -79,7 +79,7 @@ Workflows use courier agents `claudex:relay-luna`, `claudex:relay-terra`, `claud
 registers). In a Mods-off session, those relays or Bash can dispatch a headless worker:
 
 ```bash
-claudex-worker run TIER [--cwd DIR] [--effort low|medium|high|xhigh|max|ultra] [--mode read|edit] < brief.md
+claudex-worker run TIER [--cwd DIR] [--effort low|medium|high|xhigh|max|ultra|persistent] [--mode read|edit] < brief.md
 claudex-worker resume SESSION_ID TIER < followup.md     # same conversation; id is in the footer
 claudex-worker start TIER [options] < brief.md          # prints JOB
 claudex-worker wait JOB [--timeout 540]                 # exit 5 = still running, call again

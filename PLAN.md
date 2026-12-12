@@ -10,7 +10,7 @@ Decisions (user, 2026-09-18):
 |---|---|
 | Architecture | **Sidecar workers.** Main Fable session is plain first-party `claude` with **no proxy** → Remote Control/phone, push notifications, auto mode, plan mode, skip-permissions, tool search, 1M, fast mode all untouched. GPT tiers run as child headless Claude Code processes (`claude -p --model <gpt slug>`) pointed at a local GPT-only proxy |
 | Proxy | **Our own, written in C.** No third-party code touches a credential. GPT-only: no Claude passthrough, and the Claude credential never reaches it (child gets a dummy `ANTHROPIC_AUTH_TOKEN`, which per docs replaces the subscription login for that process) |
-| Tiers | `luna`, `terra`, `sol`, `astra` via family aliases resolved by the proxy's current catalog; the fallback table is `gpt-6-luna`, `gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.2-astra`. `gpt-5.6-terra` is retired and never requested. |
+| Tiers | `luna`, `terra`, `sol`, `astra` via family aliases resolved by the proxy's current catalog; the fallback table is `gpt-6-luna`, `gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.3-astra`. `gpt-5.6-terra` is retired and never requested. |
 | Client identity | Honest: identifies as Claude Code (third-party harness). Never `codex_cli_rs` or `x-openai-internal-*`. Backend refuses → STOP and report |
 | Claude-native | Must remain fully intact and is the default. GPT is opt-in, in two roles (subagent, adversary), **fully user-controllable by prompt, slash command, config file, or CLI/env** |
 
@@ -37,7 +37,7 @@ Heads-up (not touched): `~/.config/claude-code-proxy/codex/auth.json` (2026-09-1
 ### 1. `claudex-proxy` (C17; libcurl + yyjson + pthreads + libseccomp; Makefile)
 Surface: `POST /v1/messages` (stream + non-stream), `POST /v1/messages/count_tokens` (local estimate), `GET /v1/models`, `GET /healthz`; all else 404. Binds `127.0.0.1:18765` only. Upstream host **compiled in**: `https://chatgpt.com/backend-api/codex/responses` (HTTPS SSE; no WebSocket). Thread-per-connection, `Connection: close`, Content-Length bodies only, body cap.
 
-Model handling: `gpt-luna|terra|sol|astra` family aliases and versioned slugs resolve to the highest served version of each current family; a family missing from the newest generation resolves to sol. The proxy refreshes the backend model catalog at startup and every six hours, with a fallback table if fetching fails. Optional `@effort` suffix (`gpt-astra@ultra`) → `reasoning.effort`; request `output_config.effort` honoured if present; else family default (luna low, terra medium, sol high, astra xhigh). Non-GPT model names (headless child's background/haiku calls) → luna, logged.
+Model handling: `gpt-luna|terra|sol|astra` family aliases and versioned slugs resolve to the highest served version of each current family; a family missing from the newest generation resolves to sol. The proxy refreshes the backend model catalog at startup and every six hours, with a fallback table if fetching fails. Optional `@effort` suffix (`gpt-astra@ultra`, `gpt-astra@persistent`); request `output_config.effort` honoured if present; else family default (luna low, terra medium, sol high, astra xhigh). `reasoning.effort` carries the name, except `ultra` → `max` and `persistent` → `disabled` on models whose catalog entry offers it (else `max`). Non-GPT model names (headless child's background/haiku calls) → luna, logged.
 
 Request translation (Anthropic → Responses):
 - `system` → `instructions` (spike 0b fallback: `developer` input message)
@@ -103,7 +103,7 @@ Config `~/.config/claudex/config` (KEY=VALUE), every key overridable per session
 | `CLAUDEX_ADVERSARY` | `on-request` / `plans` / `plans+diffs` / `off` | when the adversarial pass runs unprompted |
 | `CLAUDEX_TIERS` | `luna,terra,sol,astra` | tiers allowed at all |
 | `CLAUDEX_DEFAULT_WORKER` | `sol` | tier when the user says "use GPT" without naming one |
-| `CLAUDEX_ADVERSARY_MODEL` | `gpt-astra@xhigh` | family alias or versioned slug + effort, up to `@ultra` |
+| `CLAUDEX_ADVERSARY_MODEL` | `gpt-astra@xhigh` | family alias or versioned slug + any claudex effort, including `@persistent` |
 | `CLAUDEX_MAX_PARALLEL` | `4` | headless jobs queue on slots; native agent admission denies at the limit |
 | `CLAUDEX_WORKER_MODE` | `edit` / `read` | worker and native agent tools; headless `yolo` is per-call only, never for native agents |
 

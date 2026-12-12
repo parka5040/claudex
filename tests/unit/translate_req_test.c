@@ -69,9 +69,10 @@ TEST(non_streaming_client_is_recorded_but_upstream_still_streams) {
 
 TEST(model_suffix_and_body_effort_resolve_through_models) {
     tr_t t = tr("{\"model\":\"gpt-6-astra@ultra[1m]\"," USER_HI "}");
-    CHECK_STR(S(&t, "/model"), "gpt-6.2-astra");
-    CHECK_STR(S(&t, "/reasoning/effort"), "ultra");
+    CHECK_STR(S(&t, "/model"), "gpt-6.3-astra");
+    CHECK_STR(S(&t, "/reasoning/effort"), "max");
     CHECK_STR(t.x.client_model, "gpt-6-astra@ultra[1m]");
+    CHECK_STR(t.x.sel.effort, "ultra");
     tr_free(&t);
     t = tr("{\"model\":\"gpt-5.6-terra\",\"output_config\":{\"effort\":\"max\"}," USER_HI "}");
     CHECK_STR(S(&t, "/model"), "gpt-6.1-terra");
@@ -79,6 +80,19 @@ TEST(model_suffix_and_body_effort_resolve_through_models) {
     tr_free(&t);
     t = tr("{\"model\":\"gpt-sol\"," USER_HI "}");
     CHECK_STR(S(&t, "/model"), "gpt-6.2-sol");
+    CHECK_STR(S(&t, "/reasoning/effort"), "high");
+    tr_free(&t);
+    t = tr("{\"model\":\"gpt-astra@persistent\"," USER_HI "}");
+    CHECK_STR(S(&t, "/model"), "gpt-6.3-astra");
+    CHECK_STR(S(&t, "/reasoning/effort"), "disabled");
+    CHECK_STR(t.x.sel.effort, "persistent");
+    tr_free(&t);
+    t = tr("{\"model\":\"gpt-astra\",\"output_config\":{\"effort\":\"persistent\"}," USER_HI "}");
+    CHECK_STR(S(&t, "/reasoning/effort"), "disabled");
+    tr_free(&t);
+    t = tr("{\"model\":\"gpt-sol@persistent\"," USER_HI "}");
+    CHECK_STR(S(&t, "/model"), "gpt-6.2-sol");
+    CHECK_STR(S(&t, "/reasoning/effort"), "max");
     tr_free(&t);
 }
 
@@ -87,12 +101,13 @@ TEST(unknown_gpt_model_is_404_and_bad_effort_is_400) {
     CHECK_INT(t.rc, -404);
     CHECK(strstr(t.err, "gpt-6.2-sol") != NULL);
     CHECK(strstr(t.err, "gpt-6-luna") != NULL);
-    CHECK(strstr(t.err, "gpt-6.2-astra") != NULL);
+    CHECK(strstr(t.err, "gpt-6.3-astra") != NULL);
     CHECK(strstr(t.err, "gpt-6.1-terra") != NULL);
     CHECK(strstr(t.err, "gpt-5.6-terra") == NULL);
     tr_free(&t);
     t = tr("{\"model\":\"gpt-6-sol@turbo\"," USER_HI "}");
     CHECK_INT(t.rc, -400);
+    CHECK(strstr(t.err, "persistent") != NULL);
     tr_free(&t);
     t = tr("{\"model\":\"gpt-sol\\u0000suffix\"," USER_HI "}");
     CHECK_INT(t.rc, -400);
@@ -340,6 +355,35 @@ TEST(background_request_for_a_claude_model_goes_to_luna) {
     tr_free(&t);
 }
 
+TEST(persistent_adds_nothing_but_the_effort_and_body_effort_is_exact) {
+    /* Same request at @persistent and @max: identical upstream bodies apart from reasoning.effort. */
+    tr_t a = tr("{\"model\":\"gpt-astra@persistent\",\"system\":\"Be brief.\"," USER_HI "}");
+    tr_t b = tr("{\"model\":\"gpt-astra@max\",\"system\":\"Be brief.\"," USER_HI "}");
+    CHECK_INT(a.rc, 0); CHECK_INT(b.rc, 0);
+    CHECK_STR(S(&a, "/reasoning/effort"), "disabled");
+    CHECK_STR(S(&b, "/reasoning/effort"), "max");
+    yyjson_mut_doc *ma = yyjson_doc_mut_copy(a.doc, NULL), *mb = yyjson_doc_mut_copy(b.doc, NULL);
+    yyjson_mut_obj_remove_key(yyjson_mut_obj_get(yyjson_mut_doc_get_root(ma), "reasoning"), "effort");
+    yyjson_mut_obj_remove_key(yyjson_mut_obj_get(yyjson_mut_doc_get_root(mb), "reasoning"), "effort");
+    CHECK(P(&a, "/prompt_cache_key") == NULL); /* no metadata, so no session id */
+    CHECK(yyjson_mut_equals(yyjson_mut_doc_get_root(ma), yyjson_mut_doc_get_root(mb)));
+    CHECK_INT(N(&a, "/input"), 2); /* developer (system) + user: no persistent-mode message */
+    yyjson_mut_doc_free(ma); yyjson_mut_doc_free(mb);
+    tr_free(&a); tr_free(&b);
+    /* A body effort with an embedded NUL is ignored: astra's default applies. */
+    tr_t t = tr("{\"model\":\"gpt-astra\",\"output_config\":{\"effort\":\"persistent\\u0000x\"}," USER_HI "}");
+    CHECK_INT(t.rc, 0);
+    CHECK_STR(S(&t, "/reasoning/effort"), "xhigh");
+    CHECK_STR(t.x.sel.effort, "xhigh");
+    tr_free(&t);
+    /* A Claude model name (background request) goes to luna at low and ignores body effort. */
+    t = tr("{\"model\":\"claude-haiku-4-5\",\"output_config\":{\"effort\":\"persistent\"}," USER_HI "}");
+    CHECK_INT(t.rc, 0);
+    CHECK_STR(S(&t, "/model"), "gpt-6-luna");
+    CHECK_STR(S(&t, "/reasoning/effort"), "low");
+    tr_free(&t);
+}
+
 TEST(unavailable_model_returns_overloaded_error_without_upstream_request) {
     const char *catalog = "{\"models\":[{\"slug\":\"gpt-6-sol\",\"visibility\":\"list\",\"supported_in_api\":true}]}";
     CHECK_INT(models_catalog_load(catalog, strlen(catalog)), 0);
@@ -380,6 +424,7 @@ int main(void) {
     RUN(tool_choice_mapping);
     RUN(session_id_is_taken_from_claude_code_metadata);
     RUN(background_request_for_a_claude_model_goes_to_luna);
+    RUN(persistent_adds_nothing_but_the_effort_and_body_effort_is_exact);
     RUN(unavailable_model_returns_overloaded_error_without_upstream_request);
     TEST_MAIN_END();
 }

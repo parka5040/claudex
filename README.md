@@ -53,31 +53,42 @@ The upstream URL is compiled in; only `-DCLAUDEX_TEST` builds can point elsewher
 one metadata line per request (model, status, timings, token counts, rate-limit headers),
 never headers or bodies.
 
-Tested with codex-cli 0.163.0. Base instructions travel as a leading developer message
+Tested with codex-cli 0.177.1. Base instructions travel as a leading developer message
 (Codex ≥ 0.162), not a top-level `instructions` field. The default catalog `client_version`
-is 0.163.0; the installed CLI's version wins when known. Top-level SSE `error` events map
-like `response.failed`. For `response.incomplete`, `max_output_tokens` maps to `max_tokens`,
-`content_filter` to `refusal`, `interrupted` to `overloaded_error` (529), and unknown or
-missing reasons to `api_error` (non-streaming: 502). Headless workers retry overloads;
-native agent steps return the error without a step-level retry.
+is 0.177.3; the installed CLI's version wins when known. The backend lists newer models only
+to newer client versions: at 0.163.0 it lists no 6.2 or 6.3 models, at 0.174.0 it lists 6.2
+but not `gpt-6.3-astra`, and at 0.177.1 and 0.177.3 it lists 6.3 (versions in between were not
+checked). With an older Codex installed, upgrade it and restart the proxy
+(`claudex-worker stop-proxy`) to reach 6.3.
+Top-level SSE `error` events map like `response.failed`. For `response.incomplete`,
+`max_output_tokens` maps to `max_tokens`, `content_filter` to `refusal`, `interrupted` to
+`overloaded_error` (529), and unknown or missing reasons to `api_error` (non-streaming: 502).
+Headless workers retry overloads; native agent steps return the error without a step-level retry.
 
 Model families: `luna`, `terra`, `sol`, `astra`. Use `gpt-luna`, `gpt-terra`, `gpt-sol`,
 `gpt-astra` (or a versioned slug such as `gpt-6.1-terra`) with optional
-`@low|medium|high|xhigh|max|ultra`. The proxy resolves even a versioned slug to its family's
-current model. It fetches the backend model catalog at startup and every six hours; only listed,
-API-supported GPT family slugs count. A family is current when served in the newest generation.
-Otherwise it uses sol. Until a successful catalog fetch (or after a failed one), fallback models
-are `gpt-6-luna`, `gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.2-astra`. As of 2026-11-17 those are
-also the served models for the four families. A rejected model triggers a refresh; retrying a
-failed request may reach a replacement, but that request still fails. `/v1/models` lists the
-current families; `/healthz` reports the resolution and whether it came from the backend
+`@low|medium|high|xhigh|max|ultra|persistent`. The proxy resolves even a versioned slug to its
+family's current model. It fetches the backend model catalog at startup and every six hours; only
+listed, API-supported GPT family slugs count. A family is current when served in the newest
+generation. Otherwise it uses sol. Until a successful catalog fetch (or after a failed one),
+fallback models are `gpt-6-luna`, `gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.3-astra`. As of 2026-12-11
+those are also the served models for the four families. A rejected model triggers a refresh;
+retrying a failed request may reach a replacement, but that request still fails. `/v1/models`
+lists the current families; `/healthz` reports the resolution and whether it came from the backend
 or fallback.
 
 `gpt-5.6-terra` is retired: every terra name, `gpt-5.6-terra` included, resolves to the current
 terra (`gpt-6.1-terra`) or, when no current terra is served, to sol. claudex never sends a
-request to a 5.6 terra. Defaults: luna low (`ultra` clamps to `max`), terra medium, sol high,
-astra xhigh. A headless worker's internal background requests (which name Claude models) go to
-luna at low effort.
+request to a 5.6 terra.
+Defaults: luna low, terra medium, sol high, astra xhigh. The backend accepts `reasoning.effort`
+values up to `max`, so the proxy translates two names before sending them upstream. claudex
+sends `ultra` as `max` (Codex sends its multi-agent effort, `xhigh` on current models, and turns on
+its multi-agent mode, which claudex does not have). `persistent` is sent as `disabled`, as Codex
+does, when the resolved model's catalog entry offers persistent (as of 2026-12-11, and in
+fallback mode, only `gpt-6.3-astra`), otherwise as `max`. The log line shows both, e.g. `effort=persistent wire=disabled`. claudex sends
+persistent's effort only: it does not add Codex's persistent-mode instructions or deadline, and a
+worker still stops at its turn limit. A headless worker's internal background requests (which
+name Claude models) go to luna at low effort.
 
 ## Control
 
@@ -98,7 +109,7 @@ Precedence: what you say in the conversation > slash command > environment > con
 | `CLAUDEX_ADVERSARY` | `on-request`, `plans`, `plans+diffs`, `off` |
 | `CLAUDEX_TIERS` | `luna,terra,sol,astra` |
 | `CLAUDEX_DEFAULT_WORKER` | `sol` |
-| `CLAUDEX_ADVERSARY_MODEL` | `gpt-astra@xhigh` (family aliases or versioned slugs accepted) |
+| `CLAUDEX_ADVERSARY_MODEL` | `gpt-astra@xhigh` (family aliases or versioned slugs, with any effort including `@persistent`) |
 | `CLAUDEX_MAX_PARALLEL` | `4` (1–16; native agent spawns count running native agents plus headless jobs and are denied at the limit; headless workers (Bash, relays, the adversary) count only headless jobs and queue, so they can exceed the limit while native agents run) |
 | `CLAUDEX_WORKER_MODE` | `edit`, `read` (headless `yolo` is per call only; not for agents) |
 
