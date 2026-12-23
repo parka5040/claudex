@@ -1,0 +1,101 @@
+"""THROWAWAY spike: Sign in with ChatGPT (open-source direct flow). Never prints tokens or identity."""
+import base64, hashlib, http.server, json, os, secrets, subprocess, sys, time, urllib.error, urllib.parse, urllib.request, uuid
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CRED, HOST = HERE / "cred.json", HERE / "registration.json"
+AUTHZ = "https://auth.openai.com/api/accounts/authorize"
+TOKEN = "https://auth.openai.com/api/accounts/oauth/token"
+REVOKE = "https://auth.openai.com/api/accounts/oauth/revoke"
+RES = "https://api.openai.com/v1"
+SCOPE = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+UA = "claudex-spike/0 (Claude Code mod; third-party harness)"
+
+def save(path, obj):
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f: json.dump(obj, f)
+    os.replace(tmp, path)
+
+def load(path): return json.loads(path.read_text()) if path.exists() else {}
+
+def form(url, data):
+    req = urllib.request.Request(url, urllib.parse.urlencode(data).encode(),
+        {"Content-Type": "application/x-www-form-urlencoded", "User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r: return r.status, r.read()
+    except urllib.error.HTTPError as e: return e.code, e.read()
+
+def oauth_error(raw):
+    try: d = json.loads(raw)
+    except ValueError: return "non-JSON error body"
+    return {k: d.get(k) for k in ("error", "error_description", "detail") if k in d}
+
+def claims(jwt):
+    p = jwt.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4)))
+
+def store(tok, client_id):
+    save(CRED, {**load(CRED), **tok, "client_id": client_id, "saved_at": int(time.time())})
+
+def login():
+    reg = load(HOST)
+    if "ext_agent_host_id" not in reg:
+        reg["ext_agent_host_id"] = "urn:uuid:" + str(uuid.uuid4()); save(HOST, reg)
+    state, nonce, verifier = (secrets.token_urlsafe(48) for _ in range(3))
+    got = {}
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a): pass
+        def do_GET(self):
+            u = urllib.parse.urlparse(self.path)
+            q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
+            ok = u.path == "/auth/callback" and secrets.compare_digest(q.get("state", ""), state)
+            if ok: got.update(q)
+            self.send_response(200 if ok else 400); self.send_header("Content-Type", "text/plain"); self.end_headers()
+            self.wfile.write(b"claudex: done, you can close this tab." if ok else b"claudex: not a valid callback")
+    try: srv = http.server.HTTPServer(("127.0.0.1", 1455), H)
+    except OSError: srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    redirect = f"http://127.0.0.1:{srv.server_port}/auth/callback"
+    client = reg.get("client_id", "dynamic_agent_client")
+    q = dict(client_id=client, ext_agent_host_id=reg["ext_agent_host_id"], response_type="code", redirect_uri=redirect,
+             scope=SCOPE, resource=RES, state=state, nonce=nonce, code_challenge_method="S256",
+             code_challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode())
+    if client == "dynamic_agent_client": q["agent_name_hint"] = "claudex"
+    url = AUTHZ + "?" + urllib.parse.urlencode(q)
+    print("SIGN-IN URL:", url, flush=True)
+    subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    srv.timeout, deadline = 5, time.time() + 1500
+    while not got and time.time() < deadline: srv.handle_request()
+    srv.server_close()
+    if not got: sys.exit("timed out waiting for the browser")
+    if "error" in got: sys.exit(f"authorization refused: {got['error']}")
+    issued = got.get("client_id") or (client if client != "dynamic_agent_client" else None)
+    if not issued: sys.exit("registration incomplete: no issued client_id")
+    reg["client_id"] = issued; save(HOST, reg)
+    st, raw = form(TOKEN, dict(grant_type="authorization_code", client_id=issued, code=got["code"],
+                               code_verifier=verifier, redirect_uri=redirect, resource=RES))
+    if st != 200: sys.exit(f"token exchange {st}: {oauth_error(raw)}")
+    tok = json.loads(raw); c = claims(tok["id_token"])
+    aud = c["aud"] if isinstance(c["aud"], list) else [c["aud"]]
+    # Spike: claims only, over TLS from the issuer. The real build must also verify the JWKS signature.
+    if c["nonce"] != nonce or issued not in aud or c["iss"].rstrip("/") != "https://auth.openai.com" or c["exp"] < time.time():
+        sys.exit("ID token claims did not validate")
+    store(tok, issued)
+    print("OK fields=", sorted(tok), "expires_in=", tok.get("expires_in"), "scope=", tok.get("scope"),
+          "earliest_refresh_in=", tok.get("earliest_refresh_at"))
+    print("plan_usage_granted=", "chatgpt.tokens.use.direct" in tok.get("scope", "").split())
+
+def refresh():
+    c = load(CRED)
+    st, raw = form(TOKEN, dict(grant_type="refresh_token", client_id=c["client_id"], refresh_token=c["refresh_token"], resource=RES))
+    if st != 200: sys.exit(f"refresh {st}: {oauth_error(raw)}")
+    tok = json.loads(raw); rotated = tok.get("refresh_token") not in (None, c["refresh_token"])
+    store(tok, c["client_id"]); print("refresh OK rotated=", rotated, "expires_in=", tok.get("expires_in"))
+
+def revoke():
+    c = load(CRED)
+    st, raw = form(REVOKE, dict(token=c["refresh_token"], token_type_hint="refresh_token", client_id=c["client_id"]))
+    print("revoke HTTP", st, "" if st == 200 else oauth_error(raw))
+    if st == 200: CRED.unlink(); print("local tokens deleted; registration.json kept")
+
+if __name__ == "__main__": {"login": login, "refresh": refresh, "revoke": revoke}[sys.argv[1]]()
