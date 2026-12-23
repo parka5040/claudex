@@ -1,260 +1,130 @@
 # claudex
 
-An opt-in GPT layer for Claude Code. GPT families (luna / terra / sol / astra) run as native
-**subagents**, headless workers and an **adversarial reviewer** inside Claude Code's harness,
-billed to the ChatGPT subscription the Codex CLI is logged into. Claude-native behaviour is
-not touched, and nothing GPT happens unless you ask for it.
+claudex adds opt-in GPT subagents and a read-only adversarial reviewer to Claude Code. It uses your ChatGPT sign-in for GPT requests. Your main Claude Code session and other agents keep using their own models and settings.
 
 ## How it works
 
-```
-your Claude Code session (first-party, no proxy, no env changes)
-        │  Bash: claudex-worker run sol <<< "brief"   (headless path)
-        ▼
-claude -p --model gpt-sol@high            headless child: own config dir, placeholder token
-        │  ANTHROPIC_BASE_URL=http://127.0.0.1:18765
-        ▼
-claudex-proxy (C, sandboxed)              Anthropic Messages  ⇄  OpenAI Responses
-        │  reads ~/.codex/auth.json read-only, per request
-        ▼
-https://chatgpt.com/backend-api/codex/responses
+```text
+Claude Code → claudex mod → claudex → claudex-openai → OpenAI
+             agent steps   policy    sign-in and       /v1/responses
+             and tools     and CLI   streaming HTTP
 ```
 
-Native `claudex:gpt-luna|terra|sol|astra` agents use the Agent tool in the main session. The mod
-serves their model steps through `claudex-worker step` and the same proxy; they are not
-headless `claude -p` children. `claudex:relay-*` couriers still use the headless path above
-for Workflow scripts and sessions where Claude Mods are off.
-
-- **Main session untouched.** No `ANTHROPIC_*` variables or model remapping in the main
-  session. Optional permissions allow Bash workers or review tools; native GPT agents keep
-  the session's permission mode and explicit deny rules, but run without prompts inside
-  claudex's confinement. Remote Control, auto mode, plan mode, native Opus/Sonnet
-  subagents and everything else behave as before. Disable the plugin and it is gone.
-- **No Claude credential ever reaches the proxy.** Headless workers run with a placeholder
-  `ANTHROPIC_AUTH_TOKEN` and a separate `CLAUDE_CONFIG_DIR` that has no login in it;
-  native agents' steps go through the local `claudex-worker step` bridge.
-- **Codex owns the ChatGPT login.** The proxy only reads `auth.json`; it never refreshes or
-  writes tokens. If the login lapses, run `codex exec 'ok'` (or `codex login`).
-- **Honest client identity.** Requests say `originator: claude-code` and
-  `User-Agent: claudex/<ver> (Claude Code; third-party harness)`. The proxy never sends
-  `codex_cli_rs` or any `x-openai-internal-*` header.
-
-## The proxy
-
-C17, libcurl + yyjson + libseccomp. Loopback only. Before serving it confines itself and
-refuses to run if it cannot: Landlock (read-only on the Codex auth dir, trust store,
-resolver files, `/etc`, and the resolver directory `resolv.conf` links into when it is a
-known one: systemd-resolved, NetworkManager, resolvconf, connman, netconfig; no writes
-anywhere; TCP bind only on its port, connect only to 443/53), seccomp (no exec, ptrace,
-mount, bpf, io_uring, namespaces), non-dumpable, no core files. Resolver files rewritten
-inside those directories while the proxy runs stay readable; other external symlink
-targets still need a restart after replacement.
-The upstream URL is compiled in; only `-DCLAUDEX_TEST` builds can point elsewhere. Logs are
-one metadata line per request (model, status, timings, token counts, rate-limit headers),
-never headers or bodies.
-
-Tested with codex-cli 0.177.1. Base instructions travel as a leading developer message
-(Codex ≥ 0.162), not a top-level `instructions` field. The default catalog `client_version`
-is 0.177.3; the installed CLI's version wins when known. The backend lists newer models only
-to newer client versions: at 0.163.0 it lists no 6.2 or 6.3 models, at 0.174.0 it lists 6.2
-but not `gpt-6.3-astra`, and at 0.177.1 and 0.177.3 it lists 6.3 (versions in between were not
-checked). With an older Codex installed, upgrade it and restart the proxy
-(`claudex-worker stop-proxy`) to reach 6.3.
-Top-level SSE `error` events map like `response.failed`. For `response.incomplete`,
-`max_output_tokens` maps to `max_tokens`, `content_filter` to `refusal`, `interrupted` to
-`overloaded_error` (529), and unknown or missing reasons to `api_error` (non-streaming: 502).
-Headless workers retry overloads; native agent steps return the error without a step-level retry.
-
-Model families: `luna`, `terra`, `sol`, `astra`. Use `gpt-luna`, `gpt-terra`, `gpt-sol`,
-`gpt-astra` (or a versioned slug such as `gpt-6.1-terra`) with optional
-`@low|medium|high|xhigh|max|ultra|persistent`. The proxy resolves even a versioned slug to its
-family's current model. It fetches the backend model catalog at startup and every six hours; only
-listed, API-supported GPT family slugs count. A family is current when served in the newest
-generation. Otherwise it uses sol. Until a successful catalog fetch (or after a failed one),
-fallback models are `gpt-6-luna`, `gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.3-astra`. As of 2026-12-11
-those are also the served models for the four families. A rejected model triggers a refresh;
-retrying a failed request may reach a replacement, but that request still fails. `/v1/models`
-lists the current families; `/healthz` reports the resolution and whether it came from the backend
-or fallback.
-
-`gpt-5.6-terra` is retired: every terra name, `gpt-5.6-terra` included, resolves to the current
-terra (`gpt-6.1-terra`) or, when no current terra is served, to sol. claudex never sends a
-request to a 5.6 terra.
-Defaults: luna low, terra medium, sol high, astra xhigh. The backend accepts `reasoning.effort`
-values up to `max`, so the proxy translates two names before sending them upstream. claudex
-sends `ultra` as `max` (Codex sends its multi-agent effort, `xhigh` on current models, and turns on
-its multi-agent mode, which claudex does not have). `persistent` is sent as `disabled`, as Codex
-does, when the resolved model's catalog entry offers persistent (as of 2026-12-11, and in
-fallback mode, only `gpt-6.3-astra`), otherwise as `max`. The log line shows both, e.g. `effort=persistent wire=disabled`. claudex sends
-persistent's effort only: it does not add Codex's persistent-mode instructions or deadline, and a
-worker still stops at its turn limit. A headless worker's internal background requests (which
-name Claude models) go to luna at low effort.
-
-## Control
-
-Roles: terra writes straightforward, well-specified code (mechanical edits, small fixes, tests
-from an exact spec). Sol writes complex multi-file implementation, refactors and debugging, takes
-any code task that is not clearly straightforward, and is the default worker. Astra reviews: the
-adversary (`gpt-astra@xhigh` by default, through `mcp__claudex__review`) handles adversarial and
-architectural reviews, and `claudex:gpt-astra` gives peer-level second opinions; neither writes
-code. Luna handles extraction, classification and summaries, and serves headless workers'
-background requests.
-
-Precedence: what you say in the conversation > slash command > environment > config file > defaults.
-
-| Key (`~/.config/claudex/config`, or env) | Values (default first) |
-|---|---|
-| `CLAUDEX` | `on`, `off` — master switch |
-| `CLAUDEX_DELEGATION` | `on-request`, `suggest`, `auto`, `off` |
-| `CLAUDEX_ADVERSARY` | `on-request`, `plans`, `plans+diffs`, `off` |
-| `CLAUDEX_TIERS` | `luna,terra,sol,astra` |
-| `CLAUDEX_DEFAULT_WORKER` | `sol` |
-| `CLAUDEX_ADVERSARY_MODEL` | `gpt-astra@xhigh` (family aliases or versioned slugs, with any effort including `@persistent`) |
-| `CLAUDEX_MAX_PARALLEL` | `4` (1–16; native agent spawns count running native agents plus headless jobs and are denied at the limit; headless workers (Bash, relays, the adversary) count only headless jobs and queue, so they can exceed the limit while native agents run) |
-| `CLAUDEX_WORKER_MODE` | `edit`, `read` (headless `yolo` is per call only; not for agents) |
-
-`claudex-worker` enforces the master switch, tier list and parallel limit (including native
-agent admission) itself, so they hold even if a model ignores its instructions. One session
-only: `CLAUDEX=off claude`. `claudex-worker status` shows the current proxy model resolution
-when available.
-
-**Upgrading from 0.4:** terra is its own tier again, and terra and sol no longer stand in for
-each other. A tier list that names terra but not sol (for example `CLAUDEX_TIERS=luna,terra,astra`)
-used to enable sol and now enables only terra. A tier list you set without terra (for example
-the old default `luna,sol,astra`) used to run `CLAUDEX_DEFAULT_WORKER=terra`,
-`CLAUDEX_ADVERSARY_MODEL=gpt-terra…` and `claudex-worker run terra` on sol; those are now
-refused until you add terra to the list, or name sol instead to keep the old behaviour. If you
-never set `CLAUDEX_TIERS`, the new default includes terra.
-
-```
-claudex-worker run TIER [--cwd DIR] [--effort E] [--mode read|edit|yolo] < brief
-claudex-worker resume SESSION_ID TIER < follow-up
-claudex-worker start TIER … | wait JOB [--timeout S] | result JOB
-claudex-worker config | set KEY VALUE | status | stop-proxy
-```
-
-## Claude Mods
-
-Claude Code 2.1.302 or later can load the claudex mod. With `CLAUDEX=on` it registers
-`claudex:gpt-luna`, `claudex:gpt-terra`, `claudex:gpt-sol` and `claudex:gpt-astra` as native
-Agent types for enabled tiers. Dispatch them with the Agent tool, normally in the background: their tool
-rows appear live in the agent panel and the Agent tool notifies the parent when they finish.
-GPT agents finish by calling SubagentHandback like native agents, and each is capped at 200 turns.
-GPT text appears when each step completes, not live as its text is streamed. Agent rows show
-the type, like native agents; `/tasks` shows the resolved GPT model and effort (e.g.
-`gpt-6.2-sol (high)`) when the proxy is up, else the last status's model or the family alias.
-TaskStop cancels the agent's step. SendMessage resumes a finished GPT agent with its original
-working directory; the resume is refused if claudex no longer has that metadata, and never
-widens read mode to edit.
-Agent admission checks the switch, enabled tiers and parallel limit; a refused spawn does
-not start an agent. GPT agent types are refused as Workflow agents (use `claudex:relay-*`)
-and as team teammates. The relays also serve Mods-off sessions; the adversary remains a
-read-only worker.
-
-Native GPT agents run **without permission prompts, confined by claudex** ("yolo, but
-sandboxed"). Auto mode cannot judge GPT calls: its classifier verdict comes with the
-Anthropic response that produced a tool call, and GPT steps make no such request. The mod
-approves only tool-call ids emitted by GPT steps, after checking the core verdict;
-explicit deny rules and plan-mode denials still apply. Agents keep the session's permission
-mode; this is not `bypassPermissions`.
-
-A mod path check confines Read, Write, Edit, Grep and Glob calls to paths lexically inside
-the agent's working directory, then checks resolved paths to reject symlinks pointing outside.
-Bash is rewritten to `/usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin /bin/bash
-'<plugin>/bin/claudex-worker' sandbox --cwd '<agent cwd>' --path "$PATH" -c '<command>'`;
-**Bash rows show this wrapper**. Background Bash is not available to GPT agents.
-Bubblewrap allows writes only in that directory and private temporary storage, with no
-network. The rest of the filesystem is read-only; `/run` is hidden (as is `/var/run` when
-it is a real directory). Home is hidden except for the working directory and existing
-read-only toolchain and cache directories (`~/.local/bin`, `~/.local/lib`, `~/.cargo`,
-`~/.rustup`, `~/go`, `~/.cache`, `~/.npm`). Residual reachable pathname sockets are those
-inside the working directory and these read-only toolchain directories. Missing or unusable
-bubblewrap refuses the command, never runs it unsandboxed. Native agents have `read`
-(Read, Grep, Glob; Bash denied) or `edit` (those plus Edit, Write, Bash) tools, not a
-per-agent `yolo` mode. Read-mode Write and Edit calls are refused at execution time, not
-only excluded from the advertised tool list.
-
-The mod shows running workers **and agents**, plan use and login life in the status line;
-GPT agents count as soon as they start. Verified on 2.1.302: `/tasks` showed
-`running · gpt-6-luna (low)` beside `running · Opus 5.5 (1M context)`, and the status line
-showed `claudex: 1 running` while the GPT agent ran. Headless workers and adversary findings
-appear in panes; completion, low-login and plan-limit notices in toasts.
-`/claudex status` (the default), `/claudex config [KEY VALUE]`,
-`/claudex workers`, and `/claudex findings [JOB]` run without a model turn. The review
-tools are `mcp__claudex__review` and `mcp__claudex__verdict`; add those names to
-`permissions.allow` for unattended reviews. For Bash relays, add
-`Bash(claudex-worker *)` if desired. Plan mode and deny rules still apply.
-
-Without the mod (Claude Mods is early access and can be switched off for an account), use the
-`/claudex:status` and `/claudex:config [KEY VALUE]` skills, or `! claudex-worker status`,
-`! claudex-worker config`, `! claudex-worker set KEY VALUE`. The mod hooks its session,
-review tools, file-path tools, Bash sandbox rewrite, GPT-call permission checks, command,
-panes, GPT agent offer/spawn and agent steps only. A non-claudex agent or main-loop step
-or Bash call passes through unchanged (F8); main-loop steps and Bash calls make no mod API
-call. All actions use worker builders, including the quoted Bash sandbox wrapper, never
-an unsandboxed command or `yolo` (F2);
-the mod never reads credentials (F3). When off it starts no new work (F4). It submits only
-owned-job completion notices, user-sent decisions, and effective policy changes (F5).
-Polling is bounded and generation-fenced (F6). Panes open on request, except unresolved
-findings needing user arbitration (F7). Plan usage is unknown when the proxy runs under
-systemd because its log is in the journal.
+The mod handles only its own agents. It translates their model requests and streams their responses back into Claude Code. Only the Python helper reads sign-in credentials or makes OpenAI requests. There is no local service or compiler step.
 
 ## Install
 
-Needs Linux 6.7+ (Landlock ABI 4), Claude Code, the Codex CLI logged in (`codex login`), and
-the build dependencies (a C compiler, make, pkg-config, libcurl, yyjson, libseccomp).
-Install the latest published release from source:
+You need Linux, Claude Code 2.1.357 or newer with mods available, Bash, jq, Python 3.9 or newer, and bubblewrap (`bwrap`). Run as your own user, not as root.
 
+From a checkout or unpacked archive:
+
+```sh
+./install.sh
 ```
+
+Or install the latest published GitHub release (also needs `curl`, `tar` and `gzip`):
+
+```sh
 curl -fsSL https://raw.githubusercontent.com/parka5040/claudex/main/install.sh | bash
 ```
 
-Pass flags after `bash -s --`:
+Use `bash -s -- --ref REF` in the pipe to select a tag or branch. If no release is published, the installer stops rather than falling back to a branch. Re-run the installer to update. `--service` is accepted for compatibility but does not install a service.
 
+The installer places `claudex` and `claudex-openai` under `${PREFIX:-$HOME/.local}/bin`, and registers a marketplace copy at `${XDG_DATA_HOME:-$HOME/.local/share}/claudex/marketplace`. Add the bin directory to your `PATH` for terminal commands. You can delete the checkout or unpacked archive after installation.
+
+## Sign in
+
+Start a new Claude Code session and run `/claudex login`. Open the URL it prints and finish signing in with ChatGPT in your browser. `/claudex status` shows the sign-in state, the effective policy and cached model resolutions. `/claudex logout` signs out. The same actions are available in a terminal as `claudex login`, `claudex status` and `claudex logout`; `claudex login --no-browser` prints the URL without trying to open a browser.
+
+If an agent reports that sign-in is needed, run `/claudex login` before trying again. If it reports a ChatGPT plan limit, don't retry. Check [ChatGPT Settings → Usage](https://chatgpt.com/settings/usage).
+
+## Control
+
+By default the director does not delegate or request a review unless you ask. Your instructions in the conversation govern what the director chooses to dispatch, within the enforced master switch, tiers and parallel limit. Values come from the environment, then `${XDG_CONFIG_HOME:-$HOME/.config}/claudex/config`, then defaults. `/claudex config` shows effective values and their sources. `/claudex config KEY VALUE` and `claudex set KEY VALUE` write the file; they do not override an environment setting.
+
+| Key | Default | Values and meaning |
+|---|---|---|
+| `CLAUDEX` | `on` | `on` or `off` — master switch |
+| `CLAUDEX_DELEGATION` | `on-request` | `on-request`, `suggest` (ask before dispatch), `auto`, `off` |
+| `CLAUDEX_ADVERSARY` | `on-request` | `on-request`, `plans`, `plans+diffs`, `off` |
+| `CLAUDEX_TIERS` | `luna,terra,sol,astra` | Comma-separated list of allowed tiers |
+| `CLAUDEX_DEFAULT_WORKER` | `sol` | Tier to use when none is named |
+| `CLAUDEX_ADVERSARY_MODEL` | `gpt-astra@xhigh` | GPT family alias or versioned slug, optionally with `@low`, `@medium`, `@high`, `@xhigh`, `@max`, `@ultra` or `@persistent` |
+| `CLAUDEX_MAX_PARALLEL` | `4` | `1`–`16`; extra spawns are refused, not queued |
+| `CLAUDEX_WORKER_MODE` | `edit` | `edit` or `read` for the four tiers; the adversary is always read-only |
+
+For a one-session opt-out, run `CLAUDEX=off claude`.
+
+## Agents and Workflows
+
+Ask Claude to use a tier, or use `/claudex:delegate <tier> <task>`. The director uses the Agent tool with `subagent_type: "claudex:gpt-<tier>"`:
+
+| Tier | Use for | Default effort |
+|---|---|---|
+| `luna` | Extraction, classification and summaries | `low` |
+| `terra` | Mechanical edits, small fixes and tests from a precise brief | `medium` |
+| `sol` | Larger implementations, refactors and debugging | `high` |
+| `astra` | Architecture reviews and peer second opinions, not code changes | `xhigh` |
+
+Agent tool calls and hand-backs appear in Claude Code. Use `/claudex workers` for the claudex agent pane, `TaskStop` to cancel an agent, and `SendMessage` to resume a normal agent when its working-directory metadata is still available. Teammates are not supported. The helper resolves families through OpenAI's model catalog, with a local cache and fallback. `ultra` is sent as `max`; `persistent` is sent as `disabled` on models that offer persistent, otherwise as `max`.
+
+In a Workflow, pass a tier's agent name as `agentType`:
+
+```js
+export const meta = { name: "summarize", description: "Summarize the repo" };
+return await agent("Summarize the main modules without editing files.", {
+  agentType: "claudex:gpt-luna"
+});
 ```
-curl -fsSL https://raw.githubusercontent.com/parka5040/claudex/main/install.sh | bash -s -- --service
-curl -fsSL https://raw.githubusercontent.com/parka5040/claudex/main/install.sh | bash -s -- --uninstall
+
+Use only the four tier agents in Workflows, not the adversary. Do not pass `schema`. Split parallel work into batches that fit within `CLAUDEX_MAX_PARALLEL`, which also counts other running claudex agents.
+
+## The adversary
+
+Ask for an adversarial review, or use `/claudex:adversary [plan|diff|path|question]`. `mcp__claudex__review` starts `claudex:gpt-adversary` in the background, using `CLAUDEX_ADVERSARY_MODEL`. It returns a review id and the agent id. The report arrives as that agent's hand-back and starts with the review id and round. Give it the artifact and neutral context, not the director's justification.
+
+The director records accepted, rebutted or unresolved findings with `mcp__claudex__verdict`. Use `/claudex findings [REVIEW]` to inspect them, decide unresolved findings, or start another round when there is a dispute. The reviewer never edits files. To run reviews unattended, allow `mcp__claudex__review` and `mcp__claudex__verdict` in Claude Code's permission settings; the installer doesn't add permission rules.
+
+## Permissions and confinement
+
+Read-mode agents have Read, Grep and Glob. Edit mode also has Edit, Write and Bash. For claudex agents, the mod approves only its own advertised tool calls that pass the session's denial checks and its confinement rules. Explicit denies and plan-mode denials still apply. Claude Code reports that its auto-mode classifier did not review GPT agents' work. Verify agent reports and changes yourself.
+
+File tools are limited to the agent's working directory, including after resolving symlinks. Edit agents cannot start in a directory that overlaps the running plugin. Agents cannot start in a directory overlapping the credential root. Bash runs under bubblewrap: no network, writable only in the working directory and private temporary storage, and home hidden except for the working directory and read-only toolchain/cache directories. The credential root is masked even if it would otherwise be mounted. Background Bash is unavailable. If sandbox setup fails, claudex refuses to run the command rather than running it unsandboxed.
+
+The threat model is a misbehaving model using its tools. It does not cover a hostile process already running as your user, or the race between a path check and Claude Code opening a file if a second agent rewrites symlinks in that directory. The Python helper keeps tokens in `auth.json` (mode 0600) in the canonical `${XDG_CONFIG_HOME:-$HOME/.config}/claudex` directory. Tokens do not go into mod state, command arguments, environment variables or logs.
+
+## Known limits
+
+- Agents are refused in `/`, your home directory or an ancestor of it. Start Claude Code in the project directory instead.
+- Workflows record the prompt, the agent's own output and tool results as text. Hook-injected reminders, images from tool results and compaction aren't captured. Structured output via `schema` isn't supported. If you force a model on every subagent and Claude Code restarts a stalled Workflow agent, Claude may answer that retry: the new id and model label no longer identify it to claudex.
+- Findings survive `/clear` and reloads. After a restart, **Another round** uses stored findings, not the original artifact; claudex does not persist the artifact.
+- There is no fallback if Claude Code turns mods off for your account, and no headless `yolo` mode.
+- There is no plan-usage display: OpenAI doesn't document an endpoint for it. Use [ChatGPT Settings → Usage](https://chatgpt.com/settings/usage).
+
+## Upgrade from 0.6
+
+Wait for old jobs to finish or cancel them before installing. The installer validates the staged 1.0 copy before disabling and stopping any old systemd user or OpenRC service or terminating the old proxy. After successful registration, it removes the old service units and the recognized `claudex-proxy` and `claudex-worker` files in `PREFIX/bin`. If registration fails, it restores the previous marketplace copy; it does not restart old services or processes.
+
+Your policy remains. Sign in again using `/claudex login`. The installer leaves old jobs, logs and `claude-config` under `~/.local/state/claudex` (or your configured state directory). You can delete that state if you no longer need it; claudex can regenerate its model cache. Remove unused `claudex-worker` Bash permissions and `mcp__claudex__run` permissions from `~/.claude/settings.json` by hand. The old sign-in and any separate checkouts are not changed.
+
+## Uninstall
+
+```sh
+~/.local/share/claudex/kit/install.sh --uninstall
+~/.local/share/claudex/kit/install.sh --uninstall --purge  # also sign out
 ```
 
-`--service` runs the proxy as a per-user systemd/OpenRC service; `--uninstall` removes it
-without downloading a release. The bootstrap selects the latest **published GitHub release**,
-downloads its source archive, checks it, then builds locally; there is no prebuilt binary. If no release is published,
-it stops and asks you to pass `--ref main` for the development branch (no silent fallback).
-Re-run the install command to update. It never edits your Claude Code permission settings;
-consider `Bash(claudex-worker *)`, `mcp__claudex__review` and `mcp__claudex__verdict`.
+Use the same `PREFIX` and XDG settings as at install time. Uninstall works from the kit after deleting the checkout; it removes the plugin registration, marketplace, terminal commands and kit without downloading an archive. Without `--purge` the ChatGPT sign-in stays on disk. To remove it later, reinstall and run `claudex logout` or uninstall with `--purge`. Purge attempts remote revocation and reports if it could only sign out locally. Policy, saved client registration and state are kept; delete them by hand if you no longer need them.
 
-From an unpacked release archive or a checkout instead:
+## Development
 
-```
-./install.sh              # checks prerequisites, builds, installs to ~/.local, registers the plugin
-./install.sh --service    # same, and runs the proxy as a per-user systemd/OpenRC service
-```
+- `make -j4 check` runs the helper, CLI, installer and plugin suites. A check that can't run prints `UNVERIFIED`.
+- `make release-check` runs the same suites and fails on any skipped check. Plugin checks need Claude Code with mods and Deno. Type checks use `.cache/mods-api/claude-code.d.ts` when present; use `MOD_TYPES=/path/to/claude-code.d.ts` to override it.
+- `tests/live/integration.sh [edit|workflow|worktree|stop|resume|limit|search|review ...]` uses real Claude Code against a loopback fixture. It needs a signed-in Claude Code and uses a little Haiku usage; it does not need ChatGPT sign-in or use the ChatGPT plan. See [SPIKES.md](SPIKES.md) for recorded live evidence.
+- `make dist` makes a source archive. `make clean` removes generated archives.
 
-The unpacked directory can be deleted afterwards. To remove everything:
-`~/.local/share/claudex/kit/install.sh --uninstall`. Build a source zip with `make dist`.
-
-## Build and test
-
-```
-make            # hardened release binary -> build/claudex-proxy
-make check      # unit tests (ASan+UBSan), fake-upstream integration, worker and plugin checks
-make fuzz       # libFuzzer harnesses, FUZZ_SECONDS=60 each
-```
-
-To release: bump the version in `plugin/.claude-plugin/plugin.json`, commit, tag and push
-`vX.Y.Z`, then publish a GitHub release (`gh release create vX.Y.Z --generate-notes`).
-The bootstrap's `releases/latest` sees published releases, not bare tags.
-
-`PROTOCOL.md` documents the backend as spoken by the open-source Codex client;
-`SPIKES.md` records what was verified live. `tests/live/native_agent.sh` is a manual
-regression check, not part of `make check`.
+See [PLAN.md](PLAN.md) for the architecture.
 
 ## Caveats
 
-Anthropic documents routing Claude Code to non-Claude models through a gateway as
-unsupported (the headless workers use that path; native agents receive GPT steps through
-the mod; your main session is not routed through a gateway).
-OpenAI's docs do not address using a ChatGPT-plan login from a third-party harness. The
-backend is undocumented and can change. Usage counts against your ChatGPT plan limits, and
-once a plan window is exhausted requests may draw on paid credits — the proxy log shows
-`used_pct` and `limit` on every line.
+claudex is not affiliated with OpenAI or Anthropic. It uses OpenAI's open-source Sign in with ChatGPT flow. GPT usage counts against your ChatGPT plan; see [ChatGPT Settings → Usage](https://chatgpt.com/settings/usage).

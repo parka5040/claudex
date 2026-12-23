@@ -1,22 +1,20 @@
 import type { Register } from 'claude-code'
-import { registerReviewTools } from './adversary.tsx'
 import { registerAgents } from './agents.ts'
+import { registerAdversary } from './adversary.tsx'
 import { registerApproval } from './approve.ts'
 import { registerCommands } from './commands.ts'
 import { registerConfinement } from './confine.ts'
-import { registerDelivery } from './delivery.ts'
-import { registerJobs } from './jobs.ts'
 import { registerWorkersPane } from './panes.tsx'
+import { registerSession } from './session.ts'
 import { registerSteps } from './step.ts'
 
 export const register: Register = on => {
-  registerJobs(on)
+  registerSession(on)
   registerCommands(on)
   registerWorkersPane(on)
-  registerDelivery(on)
   registerAgents(on)
+  registerAdversary(on)
   registerSteps(on)
   registerApproval(on)
   registerConfinement(on)
-  registerReviewTools(on)
 }

@@ -1,323 +1,398 @@
 import { atom, read } from 'claude-code'
-import type { On } from 'claude-code'
-import type { ClaudexFinding, ClaudexJob, ClaudexOwned, ClaudexReview, ClaudexRound, ClaudexVerdict } from '../types/index.d.ts'
-import { alertRound, changeReviews, contextCurrent, currentToken, isCurrent, live, nextOperation, onEnable, onSessionReady, rearmCurrent, selectReview, syncSessionCurrent } from './jobs.ts'
-import { launchFinishedCurrent, launchPendingForCurrent, onIngest, ownCurrent, persistReviewsCurrent, transitionCurrent, ownedHereCurrent } from './delivery.ts'
-import { findingsRequest, jobsRequest, parseFindings, parseJobs, resultRequest, startRequest, waitRequest } from './worker.ts'
+import type { EngineInterface, On } from 'claude-code'
+import type { ClaudexDecision, ClaudexReview } from '../types/index.d.ts'
+import { agentFor, onAgentBound, tierEnabled } from './agents.ts'
+import { parseStatus, statusRequest } from './cli.ts'
+import { onFindingsCommand } from './commands.ts'
+import { activeRound, addRound, BRIEF_LOST, buildBrief, buildSnapshot, disputes, expiredSnapshot, markSent, newReview, newestReviews,
+  pendingDecisions, recordVerdicts, restoreReviews, reviewHeader, reviewInput, settleRound, STORE_PREFIX, summarizeRound, toggleDecision, verdictInput } from './reviews.ts'
+import type { ReviewArtifact, ReviewInput, Vote } from './reviews.ts'
+import { contextCurrent, currentToken, isCurrent, live, onPolicyChange, onSessionReady, syncSessionCurrent } from './session.ts'
+import type { CurrentContext } from './session.ts'
 
-export const FINDINGS_PANE = 'claudex-findings'
-const reviewsState = atom({ plugin: 'claudex', key: 'reviews' } as const, {})
-const selectedState = atom({ plugin: 'claudex', key: 'selected' } as const, null)
-const idPattern = /^[0-9]+-(?:[0-9a-f]{8}|[0-9]+)$/
-const reviewTool = 'mcp__claudex__review'
-async function gateCurrent(tool: string, input: Record<string, unknown>): Promise<{ ok: true } | { deny: string }> {
-  const decision = await contextCurrent().checkTool(tool, input)
-  if (decision.decision === 'allow') return { ok: true }
-  if (decision.decision === 'deny') return { deny: decision.reason ?? 'denied by permission rules' }
-  return { deny: `claudex: ${tool} needs permission. Add "${tool}" to permissions.allow in ~/.claude/settings.json, or dispatch with Bash: claudex-worker start … (that path prompts).` }
-}
-type Fields = Record<string, unknown>
-type Answer = { result: string; isError?: true } | { deny: string }
-const error = (message: string): Answer => ({ result: message, isError: true })
-const validText = (value: unknown, max: number): value is string =>
-  typeof value === 'string' && value.trim().length > 0 && value.length <= max
-const roundOf = (review: ClaudexReview): ClaudexRound | undefined =>
-  review.rounds.find(round => round.round === review.active_round)
-const emptyRound = (round: number, job: string): ClaudexRound => ({
-  round, job, session: null, findings: null, findings_error: null, report: null,
-  verdicts: {}, decisions: {}, sent: [],
-})
-const plain = (e: Fields): Fields => {
-  const { tool: _tool, tool_use_id: _id, agentId: _agent, consent: _consent, ...input } = e
-  return input
-}
-let registered = false
-const sending = new Set<string>()
-const launching = new Set<string>()
+const FINDINGS_PANE = 'claudex-findings'
+const ADVERSARY = 'claudex:gpt-adversary'
+const REVIEW_TOOL = 'mcp__claudex__review'
+const reviewsKey = { plugin: 'claudex', key: 'reviews' } as const
+const selectedKey = { plugin: 'claudex', key: 'selected' } as const
+const reviewsState = atom(reviewsKey, {})
+const selectedState = atom(selectedKey, null)
+const changed = 'claudex: session or activation changed during review launch'
+const sessionChanged = 'claudex: session changed during review launch'
+const explanation = (cause: unknown, fallback: string) => cause instanceof Error ? cause.message : fallback
 
-function reviewInput(input: Fields): string | undefined {
-  if (!validText(input.artifact, 200000)) return 'artifact must be non-empty and at most 200000 characters'
-  if (input.context !== undefined && (typeof input.context !== 'string' || input.context.length > 20000)) return 'context must be at most 20000 characters'
-  if (input.cwd !== undefined && (typeof input.cwd !== 'string' || !input.cwd.startsWith('/'))) return 'cwd must be an absolute path'
-  if (input.wait !== undefined && typeof input.wait !== 'boolean') return 'wait must be boolean'
-  return undefined
+type Scope = {
+  session: string; ctx: CurrentContext; reviews: Map<string, ClaudexReview>; selected: string | null
+  artifacts: Map<string, ReviewArtifact>; links: Map<string, string>; raw: Map<string, string>
+  alerted: Set<string>; sending: Set<string>; launching: Set<string>; announcements: Map<string, Promise<string | undefined>>
 }
-function verdictInput(input: Fields): string | undefined {
-  if (typeof input.review !== 'string' || !idPattern.test(input.review)) return 'invalid review id'
-  if (!Number.isInteger(input.round) || typeof input.round !== 'number' || input.round < 1) return 'round must be a positive integer'
-  if (!Array.isArray(input.verdicts) || input.verdicts.length > 50) return 'verdicts must be an array of at most 50 items'
-  for (const item of input.verdicts) {
-    if (!item || typeof item !== 'object' || typeof item.id !== 'string' ||
-      !['accepted', 'rebutted', 'unresolved'].includes(item.stance) ||
-      !validText(item.note, 2000)) return 'invalid verdict (id, stance, and note are required)'
-  }
-  return undefined
+type Reservation = {
+  scope: Scope; review: ClaudexReview; artifact?: ReviewArtifact; brief: string; agentId?: string
+  announce?: (id: string) => Promise<string | undefined>; announcement?: Promise<string | undefined>
 }
-function summary(review: ClaudexReview, round: ClaudexRound): string {
-  if (round.findings === null) {
-    const report = round.report ?? '(no report available)'
-    return `claudex review ${review.id} round ${round.round} finished.\n\n${report.slice(0, 20000)}` +
-      (report.length > 20000 ? `\n\n[Report shortened; use claudex-worker result ${round.job} for the full report.]` : '') +
-      '\n\nno structured findings were returned; answer it in prose and do not call verdict.'
-  }
-  const lines = round.findings.map(f =>
-    `${f.id} [${f.severity}] ${f.title}${f.unverified ? ' UNVERIFIED' : ''} — ${f.evidence} — ${f.fix}`)
-  return `claudex review ${review.id} round ${round.round} finished.\n` +
-    (lines.length ? lines.join('\n') : 'No findings.') +
-    '\n\nAnswer every finding with mcp__claudex__verdict (review, round, id, stance: accepted + what changed / rebutted + evidence / unresolved); unresolved findings are the user\'s to arbitrate in the findings pane — do not settle them yourself.'
+let scope: Scope | undefined, registeredFor: CurrentContext | undefined, storeWarned = false
+const reservations = new Map<string, Reservation>()
+let stateWrites = Promise.resolve(), storeWrites = Promise.resolve()
+const here = (s: Scope): boolean => scope === s && live.session === s.session && contextCurrent() === s.ctx
+const current = (s: Scope, token: number): boolean => here(s) && isCurrent(token)
+const sameSession = async (s: Scope): Promise<boolean> => here(s) && s.session === await s.ctx.session() && here(s)
+async function sync(s: Scope, token: number): Promise<boolean> {
+  await syncSessionCurrent()
+  return current(s, token)
 }
-
-// Both the poller and the wait path use this hook. The job id is the round's
-// identity, so a repeated tick or a restored review cannot duplicate a round.
-export async function ingest(owned: ClaudexOwned, job: ClaudexJob, gen = currentToken()): Promise<string> {
-  const api = contextCurrent()
-  if (!isCurrent(gen)) return ''
-  const session = await api.session()
-  if (!isCurrent(gen) || job.owner !== session || owned.owner !== session) return ''
-  const currentOwned = live.owned[job.id]
-  if (!currentOwned || currentOwned.owner !== session || launchPendingForCurrent(currentOwned)) return ''
-  const reviewId = currentOwned.review ?? job.id
-  let review = live.reviews[reviewId]
-  if (!review) {
-    review = { id: reviewId, cwd: job.cwd ?? api.cwd, model: job.model ?? '?',
-      rounds: [emptyRound(1, job.id)], active_round: 1, running: true }
-    changeReviews(old => old[reviewId] ? old : { ...old, [reviewId]: review! })
-    review = live.reviews[reviewId]
-  }
-  const round = review?.rounds.find(item => item.job === job.id)
-  if (!review || !round) return `claudex review ${reviewId}: unknown round job ${job.id}`
-  if (round.findings !== null || round.report !== null) return summary(review, round)
-  const request = findingsRequest(api.root, job.id)
-  const found = await api.run(request.argv, request.init)
-  if (!isCurrent(gen)) return ''
-  let findings: ClaudexFinding[] | null
-  let findingsError = job.findings_error
-  try { findings = parseFindings(found) }
-  catch (cause) { findings = null; findingsError = `invalid findings: ${String(cause)}` }
-  let report: string | null = null
-  if (findings === null) {
-    const result = resultRequest(api.root, job.id)
-    const response = await api.run(result.argv, result.init)
-    if (!isCurrent(gen)) return ''
-    report = response.stdout || response.stderr || '(no report available)'
-  }
-  if (!isCurrent(gen) || session !== await api.session()) return ''
-  if (!isCurrent(gen)) return ''
-  changeReviews(old => {
-    const current = old[reviewId]
-    if (!current) return old
-    const rounds = current.rounds.map(item => item.job !== job.id || item.findings !== null || item.report !== null
-      ? item : { ...item, session: job.session, findings, findings_error: findingsError, report })
-    return { ...old, [reviewId]: { ...current, rounds,
-      running: current.active_round === round.round ? false : current.running } }
-  })
-  void persistReviewsCurrent(gen)
-  review = live.reviews[reviewId]
-  return review ? summary(review, review.rounds.find(item => item.job === job.id)!) : ''
+async function syncScope(s: Scope): Promise<boolean> {
+  await syncSessionCurrent()
+  return here(s)
 }
-
-async function waitFor(id: string, seconds: number, owner: string): Promise<Answer> {
-  const api = contextCurrent()
-  const token = currentToken()
-  if (!ownedHereCurrent(id, owner)) return error('not a job of this session')
-  if (!transitionCurrent(id, 'pending', 'waiting', token)) return error(`claudex job ${id} is already being delivered`)
-  try {
-    const request = waitRequest(api.root, id, seconds)
-    const result = await api.run(request.argv, request.init)
-    if (!isCurrent(token)) return error('claudex activation changed')
-    if (result.exitCode === 5) {
-      transitionCurrent(id, 'waiting', 'pending', token)
-      const since = live.owned[id]?.since ?? Math.floor((await api.now()) / 1000)
-      if (!isCurrent(token)) return error('claudex activation changed')
-      const elapsed = Math.max(0, Math.floor((await api.now()) / 1000) - since)
-      if (!isCurrent(token)) return error('claudex activation changed')
-      return { result: `claudex job ${id} still running (elapsed ${Math.floor(elapsed / 60)}m${elapsed % 60}s); a completion notification will follow.` }
+const visibleId = (s: Scope) => s.selected ?? [...s.reviews.keys()].at(-1)
+function prunePrivate(s: Scope): void {
+  const keep = new Set(newestReviews([...s.reviews.values()]).map(r => r.id))
+  for (const review of s.reviews.values()) if (review.running) keep.add(review.id)
+  for (const id of s.artifacts.keys()) {
+    if (keep.has(id)) continue
+    s.artifacts.delete(id)
+    // The native registry also retains the brief for prompt repair on resume.
+    for (const round of s.reviews.get(id)?.rounds ?? []) {
+      const agent = agentFor(round.agentId)
+      if (agent?.tier === 'adversary') agent.prompt = null
     }
-    const lookup = jobsRequest(api.root, { ids: [id] })
-    const [job] = parseJobs(await api.run(lookup.argv, lookup.init))
-    if (!isCurrent(token)) return error('claudex activation changed')
-    if (job && job.state !== 'missing' && live.owned[id]) await ingest(live.owned[id]!, job, token)
-    if (!isCurrent(token)) return error('claudex activation changed')
-    transitionCurrent(id, 'waiting', 'delivered', token)
-    const text = [result.stdout, result.stderr].filter(Boolean).join('\n') || '(no report returned)'
-    const suffix = result.isStdoutTruncated || result.isStderrTruncated
-      ? `\n[Output truncated; use claudex-worker result ${id} for the full report.]` : ''
-    return result.exitCode === 0 ? { result: text + suffix } : error(text + suffix)
-  } catch (cause) {
-    if (!isCurrent(token)) return error('claudex activation changed')
-    transitionCurrent(id, 'waiting', 'pending', token)
-    return error(`claudex-worker did not answer: ${String(cause)}`)
   }
+  for (const agent of s.raw.keys()) if (!keep.has(s.links.get(agent) ?? '')) s.raw.delete(agent)
 }
-
-function changeReview(fn: (old: Record<string, ClaudexReview>) => Record<string, ClaudexReview>): void {
-  changeReviews(fn)
-  void persistReviewsCurrent()
+function publish(s: Scope): Promise<void> {
+  const reviews = Object.fromEntries(s.reviews), selected = s.selected
+  stateWrites = stateWrites.then(async () => {
+    if (!await sameSession(s)) return
+    await s.ctx.writeReviews(reviews)
+    if (await sameSession(s)) await s.ctx.writeSelected(selected)
+  }).catch(() => {})
+  return stateWrites
 }
-
-async function toggleDecision(id: string, round: number, finding: string, side: 'claude' | 'gpt'): Promise<void> {
-  const token = currentToken()
-  const session = await contextCurrent().session()
-  if (!isCurrent(token) || !ownedHereCurrent(id, session)) return
-  changeReview(old => {
-    const review = old[id]
-    if (!review || review.active_round !== round) return old
-    return { ...old, [id]: { ...review, rounds: review.rounds.map(item => {
-      if (item.round !== round || item.verdicts[finding]?.stance !== 'unresolved' ||
-        item.sent.includes(finding)) return item
-      const decisions = { ...item.decisions }
-      if (decisions[finding] === side) delete decisions[finding]
-      else decisions[finding] = side
-      return { ...item, decisions }
-    }) } }
-  })
+function storeWarning(s: Scope, reason = 'persistent review storage unavailable'): void {
+  if (storeWarned || !here(s)) return
+  storeWarned = true
+  s.ctx.toast(`claudex: ${reason}; findings remain in this session`)
 }
-
-export function registerReviewTools(on: On): void {
-  onEnable(async () => {
-    if (registered) return
-    await contextCurrent().registerTool({
-      name: 'review', description: 'Start a read-only adversary review with structured findings; notify on completion.',
-      inputSchema: { type: 'object', properties: {
-        artifact: { type: 'string' }, context: { type: 'string' }, cwd: { type: 'string' },
-        wait: { type: 'boolean' },
-      }, required: ['artifact'] },
-    })
-    await contextCurrent().registerTool({
-      name: 'verdict', description: 'Record a stance on each finding in the active adversary round.',
-      inputSchema: { type: 'object', properties: {
-        review: { type: 'string' }, round: { type: 'integer' },
-        verdicts: { type: 'array', items: { type: 'object', properties: {
-          id: { type: 'string' }, stance: { type: 'string', enum: ['accepted', 'rebutted', 'unresolved'] },
-          note: { type: 'string' },
-        }, required: ['id', 'stance', 'note'] } },
-      }, required: ['review', 'round', 'verdicts'] },
-    })
-    registered = true
-  })
-  onIngest(ingest)
-  onSessionReady(async () => {
-    const api = contextCurrent()
-    const token = currentToken()
-    changeReview(old => Object.fromEntries(Object.entries(old).map(([id, review]) => [id,
-      review.launching && !launching.has(review.launching) ? { ...review, launching: undefined } : review])))
-    for (const review of Object.values(live.reviews)) {
-      for (const round of review.rounds) {
-        if (!isCurrent(token)) return
-        if (round.findings !== null || round.report !== null) continue
-        const request = jobsRequest(api.root, { ids: [round.job] })
-        const [job] = parseJobs(await api.run(request.argv, request.init))
-        if (!isCurrent(token)) return
-        const owned = live.owned[round.job]
-        if (owned && job && !['running', 'missing'].includes(job.state)) await ingest(owned, job, token)
+function persist(s: Scope): Promise<void> {
+  const reviews = [...s.reviews.values()]
+  storeWrites = storeWrites.then(async () => {
+    if (!here(s)) return
+    const now = await s.ctx.now()
+    if (await sameSession(s)) {
+      const { value, oversized } = buildSnapshot(reviews, now)
+      await s.ctx.setStore(STORE_PREFIX + s.session, value)
+      if (oversized) storeWarning(s, `review ${oversized.id} round ${oversized.round} exceeds 768 KiB and could not be saved`)
+    }
+  }).catch(() => storeWarning(s))
+  return storeWrites
+}
+function restoreReview(s: Scope, review: ClaudexReview): void {
+  s.reviews.set(review.id, review)
+  for (const round of review.rounds) s.links.set(round.agentId, review.id)
+}
+function restore(s: Scope, fromState: boolean): Promise<void> {
+  storeWrites = storeWrites.then(async () => {
+    if (fromState) {
+      const kept = await s.ctx.readReviews().catch(() => null)
+      if (!await sameSession(s)) return
+      if (kept?.reviews) {
+        for (const review of Object.values(kept.reviews)) restoreReview(s, review)
+        if (kept.selected && s.reviews.has(kept.selected)) s.selected = kept.selected
+        for (const review of s.reviews.values()) for (const round of review.rounds) {
+          if (Object.values(round.verdicts).some(v => v.stance === 'unresolved')) s.alerted.add(`${review.id}:${round.round}`)
+        }
       }
     }
-  })
-  on('tool.call', { tool: reviewTool }, async ($, e): Promise<Answer> => {
+    const key = STORE_PREFIX + s.session
+    const now = await s.ctx.now()
+    if (!await sameSession(s)) return
+    const saved = await s.ctx.getStore(key)
+    if (!await sameSession(s)) return
+    if (!s.reviews.size) for (const review of restoreReviews(saved, now)) restoreReview(s, review)
+    const keys = await s.ctx.storeKeys()
+    for (const name of keys) {
+      if (!here(s)) return
+      if (name.startsWith('claudex:v1:')) await s.ctx.deleteStore(name)
+      else if (name.startsWith(STORE_PREFIX)) {
+        const value = name === key ? saved : await s.ctx.getStore(name)
+        if (expiredSnapshot(value, now) && await sameSession(s)) await s.ctx.deleteStore(name)
+      }
+    }
+  }).catch(() => storeWarning(s))
+  return storeWrites
+}
+function nextId(s: Scope): string {
+  let id: string
+  do { id = 'R' + Math.floor(Math.random() * 0x1000000).toString(16).padStart(6, '0') }
+  while (s.reviews.has(id) || [...reservations.values()].some(item => item.review.id === id))
+  return id
+}
+function bind(s: Scope, reservation: Reservation, id: string, cwd: string, model: string): void {
+  const latest = s.reviews.get(reservation.review.id) ?? reservation.review
+  const review = addRound({ ...latest, cwd, model }, id)
+  s.reviews.set(review.id, review)
+  s.links.set(id, review.id)
+  if (reservation.artifact) s.artifacts.set(review.id, reservation.artifact)
+  prunePrivate(s)
+  reservation.agentId = id
+  // The report can reach us before the launcher returns; let the parent learn this id first.
+  if (reservation.announce) {
+    const announcement = reservation.announce(id)
+    reservation.announcement = announcement
+    s.announcements.set(id, announcement)
+    void announcement.then(() => s.announcements.delete(id))
+  }
+  void publish(s)
+}
+
+async function announceRound($: EngineInterface, s: Scope, review: string, n: number, id: string): Promise<string | undefined> {
+  try {
+    if (!await sameSession(s)) return sessionChanged
+    const appended = await $.session.append({ message: { type: 'user', content: [{ type: 'text',
+      text: `Started claudex review ${review} round ${n} (agent ${id}). Its report will arrive as that agent's hand-back.` }] } })
+    return appended.deny
+  } catch (cause) { return explanation(cause, 'could not append the announcement') }
+}
+
+type Launch = { result: string } | { deny: string }
+async function launchReview($: EngineInterface, s: Scope, token: number, input?: ReviewInput, prior?: ClaudexReview, parentAgentId?: string): Promise<Launch> {
+  if (!current(s, token) || !live.on) return { deny: 'claudex is off' }
+  if (prior && (prior.running || s.launching.has(prior.id))) return { deny: 'claudex: a review round is already launching or running' }
+  if (prior) s.launching.add(prior.id)
+  let description: string | undefined
+  try {
+    const artifact = input ? { artifact: input.artifact, context: input.context } : prior && s.artifacts.get(prior.id)
+    const cwd = input?.cwd ?? await $.session.cwd()
+    if (!await sync(s, token)) return { deny: changed }
+    const brief = buildBrief(artifact, prior)
+    const permission = await $.tool.check({ tool: REVIEW_TOOL, input: input ?? { artifact: artifact?.artifact ?? brief,
+      ...(artifact?.context !== undefined ? { context: artifact.context } : {}), cwd } })
+    if (!await sync(s, token)) return { deny: changed }
+    if (permission.decision === 'ask') return { deny: `claudex: ${REVIEW_TOOL} needs permission; allow it in Claude Code settings` }
+    if (permission.decision === 'deny') return { deny: permission.reason ?? 'denied by permission rules' }
+    const request = statusRequest($.plugin.root)
+    const policy = parseStatus(await $.process.run(request.argv, request.init)).policy
+    if (!await sync(s, token)) return { deny: changed }
+    if (policy.CLAUDEX !== 'on') return { deny: 'claudex is off' }
+    if (!tierEnabled('adversary', policy)) return { deny: `claudex: the adversary model's tier is not enabled (CLAUDEX_TIERS=${policy.CLAUDEX_TIERS})` }
+    const now = await $.clock.now()
+    if (!await sync(s, token)) return { deny: changed }
+    const latest = prior && s.reviews.get(prior.id)
+    if (prior && (!latest || latest.active_round !== prior.active_round || latest.running)) return { deny: 'claudex: review changed; retry Another round' }
+    const review = latest ?? newReview(nextId(s), cwd, 'adversary', now)
+    const n = review.active_round + 1
+    description = `review ${review.id} round ${n}`
+    const reservation: Reservation = { scope: s, review, artifact, brief,
+      announce: prior ? id => announceRound($, s, review.id, n, id) : undefined }
+    reservations.set(description, reservation)
+    const spawned = await $.agent.spawn({ subagentType: ADVERSARY, description, prompt: `claudex ${description}`, cwd, parentAgentId })
+    if (!await syncScope(s)) return { deny: sessionChanged }
+    if (spawned.deny) return { deny: spawned.deny }
+    // The exact id from the inner native spawn is authoritative; the outer result's id is optional.
+    const id = reservation.agentId
+    if (!id || (spawned.agentId && spawned.agentId !== id)) return { deny: 'claudex: the review launch did not return a bound agent id' }
+    const model = s.reviews.get(review.id)?.model ?? spawned.model ?? 'adversary'
+    const announcementError = await reservation.announcement
+    await stateWrites
+    if (!await syncScope(s)) return { deny: sessionChanged }
+    if (announcementError) return { deny: `claudex: review ${review.id} round ${n} started as agent ${id}, but announcement failed: ${announcementError}` }
+    return { result: `Started review ${review.id} as agent ${id} (${model}). Its report will arrive as that agent's hand-back.` }
+  } catch (cause) {
+    return { deny: here(s) ? `claudex: ${explanation(cause, 'review launch failed')}` : sessionChanged }
+  } finally {
+    if (description) reservations.delete(description)
+    if (prior) s.launching.delete(prior.id)
+  }
+}
+
+const fields = (e: unknown): Record<string, unknown> => {
+  const { tool: _tool, tool_use_id: _id, agentId: _agent, consent: _consent, requestMeta: _meta, ...input } = e as Record<string, unknown>
+  return input
+}
+const error = (result: string) => ({ result, isError: true as const })
+const open = ($: EngineInterface) => $.ui.open({ id: FINDINGS_PANE, title: 'claudex adversary review' })
+
+async function changeDecision(s: Scope, id: string, n: number, finding: string, side: ClaudexDecision): Promise<void> {
+  const token = currentToken()
+  if (!here(s) || !await sync(s, token) || !live.on || visibleId(s) !== id || s.sending.has(`${id}:${n}`)) return
+  const review = s.reviews.get(id)
+  if (review?.active_round !== n) return
+  s.reviews.set(id, toggleDecision(review, finding, side))
+  await publish(s)
+}
+async function sendDecisions($: EngineInterface, s: Scope, id: string, n: number): Promise<void> {
+  const key = `${id}:${n}`, token = currentToken()
+  if (!here(s) || s.sending.has(key)) return
+  s.sending.add(key)
+  try {
+    if (!await sync(s, token) || !live.on || visibleId(s) !== id) return
+    const review = s.reviews.get(id)
+    const round = review?.active_round === n && activeRound(review)
+    if (!round) return
+    const decisions = pendingDecisions(round)
+    if (!decisions.length) return
+    const text = `User arbitration on review ${id} round ${n}: ` + decisions.map(finding =>
+      `${finding} → ${round.decisions[finding] === 'gpt' ? 'GPT is right: apply its fix' : 'Claude is right: keep as is'}`).join('; ') + '.'
+    const response = await $.prompt.submit({ text })
     await syncSessionCurrent()
-    const token = currentToken()
-    const input = plain(e as unknown as Fields)
-    if (!live.on) return error('claudex is off')
+    if (!here(s)) return
+    if (response.drop) { $.ui.toast(`claudex: decisions not sent: ${response.drop}`); return }
+    // An accepted prompt cannot be unsent: acknowledge it even across off/on in this same session.
+    const latest = s.reviews.get(id)
+    if (latest) { s.reviews.set(id, markSent(latest, n, decisions)); await publish(s) }
+  } catch (cause) {
+    if (here(s)) $.ui.toast(`claudex: decisions not sent: ${explanation(cause, 'submission failed')}`)
+  } finally { s.sending.delete(key) }
+}
+
+export function registerAdversary(on: On): void {
+  onSessionReady(async (_token, registry) => {
+    const s: Scope = { session: live.session, ctx: contextCurrent(), reviews: new Map(), selected: null,
+      artifacts: new Map(), links: new Map(), raw: new Map(), alerted: new Set(), sending: new Set(), launching: new Set(), announcements: new Map() }
+    scope = s
+    await restore(s, registry?.session === s.session)
+    if (here(s)) await publish(s)
+  })
+  onPolicyChange(async token => {
+    const s = scope
+    if (!s || !current(s, token) || !live.on || registeredFor === s.ctx) return
+    await s.ctx.registerTool({ name: 'review', description: 'Start a read-only GPT adversary review in the background. The report arrives as the named agent’s hand-back.',
+      inputSchema: { type: 'object', additionalProperties: false, properties: {
+        artifact: { type: 'string', minLength: 1, maxLength: 200000 }, context: { type: 'string', maxLength: 20000 },
+        cwd: { type: 'string', pattern: '^/' },
+      }, required: ['artifact'] } })
+    if (!current(s, token)) return
+    await s.ctx.registerTool({ name: 'verdict', description: 'Record a stance on each finding in the active adversary round.',
+      inputSchema: { type: 'object', properties: {
+        review: { type: 'string', pattern: '^R[0-9a-f]{6}$' }, round: { type: 'integer' },
+        verdicts: { type: 'array', items: { type: 'object', properties: {
+          id: { type: 'string' }, stance: { type: 'string', enum: ['accepted', 'rebutted', 'unresolved'] }, note: { type: 'string' },
+        }, required: ['id', 'stance', 'note'] } },
+      }, required: ['review', 'round', 'verdicts'] } })
+    if (current(s, token)) registeredFor = s.ctx
+  })
+  onAgentBound((id, spawn, origin, agent) => {
+    const s = scope
+    if (agent.tier !== 'adversary' || spawn.resume || !s || !here(s) || s.links.has(id)) return
+    const reserved = origin.plugin === 'claudex' ? reservations.get(spawn.description) : undefined
+    if (reserved) {
+      if (reserved.scope !== s || reserved.agentId) return
+      agent.prompt = reserved.brief
+      bind(s, reserved, id, agent.cwd, agent.model.slug)
+    } else {
+      const artifact = { artifact: spawn.prompt }
+      const brief = buildBrief(artifact)
+      agent.prompt = brief
+      bind(s, { scope: s, artifact, brief,
+        review: newReview(nextId(s), agent.cwd, agent.model.slug, agent.started) }, id, agent.cwd, agent.model.slug)
+    }
+  })
+  on('tool.call', { tool: REVIEW_TOOL }, async ($, e) => {
+    const input = fields(e)
     const invalid = reviewInput(input)
     if (invalid) return error(invalid)
-    const permission = await gateCurrent(reviewTool, input)
     await syncSessionCurrent()
-    if (!isCurrent(token)) return error('claudex activation changed')
-    if ('deny' in permission) return { deny: permission.deny }
-    try {
-      const owner = await $.session.id()
-      if (!isCurrent(token) || !live.on) return error('claudex is off')
-      const cwd = (input.cwd as string | undefined) ?? contextCurrent().cwd
-      const request = startRequest($.plugin.root, {
-        tier: 'adversary', brief: `Context:\n${input.context || '(none)'}\n\nArtifact:\n${input.artifact}`,
-        owner, cwd: input.cwd as string | undefined,
-      })
-      const result = await $.process.run(request.argv, request.init)
-      if (result.exitCode !== 0) return error(result.stderr || result.stdout || `claudex-worker start failed (${result.exitCode})`)
-      const id = result.stdout.trim()
-      if (!idPattern.test(id)) return error(`claudex-worker returned an invalid job id: ${id}`)
-      await syncSessionCurrent()
-      if (owner !== live.session) return error(`claudex review ${id} belongs to an earlier conversation`)
-      const model = live.status?.policy.CLAUDEX_ADVERSARY_MODEL ?? 'adversary'
-      changeReview(old => old[id] ? old : { ...old, [id]: {
-        id, cwd, model, rounds: [emptyRound(1, id)], active_round: 1, running: true,
-      } })
-      if (!await ownCurrent(id, 'adversary', id, owner)) return error(`claudex review ${id} belongs to an earlier conversation`)
-      if (input.wait === true) return await waitFor(id, 540, owner)
-      return { result: `Started review ${id} (${model}). You will get a notification when it finishes; pass wait: true to review to wait for completion.` }
-    } catch (cause) {
-      return error(`claudex-worker did not answer: ${String(cause)}`)
-    }
-  })
-  on('tool.call', { tool: 'mcp__claudex__verdict' }, async ($, e): Promise<Answer> => {
-    await syncSessionCurrent()
-    const input = plain(e as unknown as Fields)
+    if (!scope) return error('claudex session has not started')
+    return await launchReview($, scope, currentToken(), input as ReviewInput, undefined, e.agentId)
+  }).catch(() => error('claudex: review launch failed'))
+  on('tool.call', { tool: 'mcp__claudex__verdict' }, async ($, e) => {
+    const input = fields(e)
     const invalid = verdictInput(input)
     if (invalid) return error(invalid)
-    const id = input.review as string
-    const n = input.round as number
-    const token = currentToken()
-    const session = await $.session.id()
-    if (!isCurrent(token)) return error('review activation changed')
-    const review = live.reviews[id]
-    if (!review) return error(`unknown review ${id}`)
-    if (!ownedHereCurrent(id, session)) return error('not a review of this session')
-    if (n !== review.active_round) return error(`stale round ${n}; active is ${review.active_round}`)
-    const round = roundOf(review)
-    if (!round || round.findings === null) return error(`review ${id} has no structured findings`)
-    const votes = input.verdicts as { id: string; stance: ClaudexVerdict['stance']; note: string }[]
-    for (const vote of votes) {
-      if (!round.findings.some(f => f.id === vote.id)) return error(`unknown finding ${vote.id}`)
+    await syncSessionCurrent()
+    const s = scope, token = currentToken()
+    if (!s || !here(s) || !live.on) return error('claudex is off')
+    const id = input.review as string, n = input.round as number, votes = input.verdicts as Vote[]
+    const result = recordVerdicts(s.reviews.get(id), id, n, votes)
+    if ('error' in result) return error(result.error)
+    s.reviews.set(id, result.review)
+    const key = `${id}:${n}`, alert = !!result.unresolved && !s.alerted.has(key)
+    if (result.unresolved) s.selected = id
+    if (alert) s.alerted.add(key)
+    await Promise.all([publish(s), persist(s)])
+    if (!await sync(s, token)) return error('claudex: review activation changed')
+    if (alert) {
+      await open($)
+      if (await sync(s, token)) $.ui.toast(`claudex: ${result.unresolved} findings need your decision — /claudex findings`)
     }
-    await changeReview(old => {
-      const current = old[id]
-      if (!current || current.active_round !== n) return old
-      return { ...old, [id]: { ...current, rounds: current.rounds.map(item => item.round !== n ? item : {
-        ...item, verdicts: { ...item.verdicts, ...Object.fromEntries(votes.map(v => [v.id, { stance: v.stance, note: v.note }])) },
-      }) } }
-    })
-    if (!isCurrent(token)) return error('review activation changed')
-    const current = live.reviews[id]
-    if (!current || current.active_round !== n) return error(`stale round ${n}; active is ${current?.active_round ?? '?'}`)
-    const active = roundOf(current)!
-    const unanswered = (active.findings ?? []).filter(f => !active.verdicts[f.id]).map(f => f.id)
-    const unresolved = Object.values(active.verdicts).filter(v => v.stance === 'unresolved').length
-    if (unresolved) selectReview(id)
-    if (unresolved && alertRound(`${id}:${n}`)) {
-      void persistReviewsCurrent(token)
-      await $.ui.open({ id: FINDINGS_PANE, title: 'claudex adversary review' })
-      if (isCurrent(token)) $.ui.toast(`claudex: ${unresolved} findings need your decision — /claudex findings`)
+    return { result: result.unanswered.length ? `Recorded ${votes.length}. Unanswered: ${result.unanswered.join(', ')}.` : 'All findings answered.' }
+  }).catch(() => error('claudex: verdict failed'))
+  on('agent.report', { subagentType: ADVERSARY }, async ($, e, next) => {
+    const session = live.session
+    await syncSessionCurrent()
+    const s = scope
+    if (!s || !here(s) || (session && session !== s.session)) return next(e)
+    const id = s.links.get(e.agentId)
+    if (!id) return next(e)
+    const previous = s.reviews.get(id)
+    const round = previous?.rounds.find(item => item.agentId === e.agentId)
+    if (!previous || !round) return next(e)
+    let text: string, saved: Promise<unknown> | undefined
+    if (round.settled) {
+      text = `${reviewHeader(previous, round)}\nThis round was already recorded.${e.text ? `\n\n${e.text}` : ''}`
+    } else {
+      const agent = agentFor(e.agentId)
+      const reason = e.text.trim() === `claudex: ${BRIEF_LOST}` ? BRIEF_LOST : undefined
+      const review = settleRound(agent && !agent.cwdError ? { ...previous, cwd: agent.cwd } : previous, e.agentId, e.status, e.text, reason)
+      const settled = review.rounds.find(item => item.agentId === e.agentId)!
+      s.reviews.set(id, review)
+      if (!settled.findings && e.text.trim() && !reason) s.raw.set(e.agentId, e.text)
+      prunePrivate(s)
+      text = summarizeRound(review, settled, reason ? '' : e.text)
+      saved = Promise.all([publish(s), persist(s)])
     }
-    return { result: unanswered.length ? `Recorded ${votes.length}. Unanswered: ${unanswered.join(', ')}.` : 'All findings answered.' }
+    const result = await next(e)
+    await Promise.all([saved, s.announcements.get(e.agentId)])
+    return result.consumed !== undefined ? result : { ...result, text }
+  })
+  onFindingsCommand(async (args, show) => {
+    const s = scope, token = currentToken()
+    if (args.length > 1) return { text: 'Usage: /claudex findings [REVIEW]' }
+    if (!s || !here(s)) return { text: 'No adversary reviews yet.' }
+    const id = args[0]
+    if (id && !s.reviews.has(id)) return { text: `Unknown review ${id}.` }
+    s.selected = id ?? [...s.reviews.keys()].at(-1) ?? null
+    await publish(s)
+    if (!await sync(s, token)) return { text: 'claudex: session changed; retry the command' }
+    await show()
+    return { text: 'Findings pane opened.' }
+  })
+  // Keep the launch in a normal hook dispatch so our agent.spawn hook can bind it.
+  on('ui.press', { plugin: 'claudex', component: 'Pane', requestId: FINDINGS_PANE, element: /^round:R[0-9a-f]{6}:[1-9][0-9]*$/ }, async ($, e) => {
+    const s = scope, token = currentToken()
+    const [, id, n] = e.element.split(':') as [string, string, string]
+    if (s && here(s) && await sync(s, token) && visibleId(s) === id && !s.launching.has(id)) {
+      const latest = s.reviews.get(id), previous = latest && activeRound(latest)
+      if (latest && previous && !latest.running && previous.round === Number(n) && disputes(previous).length) {
+        const answer = await launchReview($, s, token, undefined, latest)
+        if ('deny' in answer && current(s, token)) $.ui.toast(answer.deny)
+      }
+    }
+    return { element: e.element }
   })
   on('ui.render', { component: 'Pane', requestId: FINDINGS_PANE }, async ($, e) => {
     const { Box, Button, Markdown, Text } = $.ui.resolve(e)
-    const reviews = await read($, reviewsState)
-    const selected = await read($, selectedState)
-    const review = selected ? reviews[selected] : Object.values(reviews).at(-1)
-    const round = review && roundOf(review)
+    const s = scope
+    const [reviews, selected] = await Promise.all([read($, reviewsState), read($, selectedState)])
+    const review = s && await sameSession(s) ? (selected && reviews[selected]) || Object.values(reviews).at(-1) : undefined
+    const round = review && activeRound(review)
     const findings = round?.findings ?? []
     const counts = { accepted: 0, rebutted: 0, unresolved: 0, pending: 0 }
-    for (const finding of findings) {
-      const stance = round?.verdicts[finding.id]?.stance
-      if (stance) counts[stance]++
-      else counts.pending++
-    }
-    const pending = findings.filter(f => round?.verdicts[f.id]?.stance === 'unresolved' &&
-      round.decisions[f.id] && !round.sent.includes(f.id))
-    const canRound = !review?.running && !review?.launching && findings.some(f =>
-      ['rebutted', 'unresolved'].includes(round?.verdicts[f.id]?.stance ?? ''))
+    for (const finding of findings) ++counts[round?.verdicts[finding.id]?.stance ?? 'pending']
+    const pending = round ? pendingDecisions(round).length : 0
+    const canRound = round && !review?.running && disputes(round).length > 0
+    const raw = round && s?.raw.get(round.agentId)
     const width = Math.max(20, e.props.bodyColumns)
     const fit = (text: string) => text.length > width ? text.slice(0, width - 3) + '...' : text
     return (
       <Box flexDirection="column">
         {!review && <Text dimColor>No adversary reviews yet.</Text>}
-        {review && round && <Box flexDirection="column">
+        {s && review && round && <Box flexDirection="column">
           <Text bold>{fit(`review ${review.id} · ${review.model} · round ${round.round} · accepted ${counts.accepted} · rebutted ${counts.rebutted} · unresolved ${counts.unresolved} · pending ${counts.pending}`)}</Text>
           {round.findings === null && !review.running && <Box flexDirection="column">
             <Text dimColor>No structured findings were returned. Answer this review in prose; do not call verdict.</Text>
             {round.findings_error && <Text dimColor>{fit(round.findings_error)}</Text>}
-            {round.report && <Markdown text={round.report.slice(0, 9500).replace(/[^\P{Cc}\t\n]/gu, '') + (round.report.length > 9500 ? `\n\n[Report shortened; use claudex-worker result ${round.job}]` : '')} />}
+            {raw && <Markdown text={raw.slice(0, 9500).replace(/[^\P{Cc}\t\n]/gu, '') + (raw.length > 9500 ? '\n\n[Report shortened; see the agent’s hand-back.]' : '')} />}
           </Box>}
           {review.running && <Text dimColor>Review round is running.</Text>}
           {findings.map(f => <Box key={f.id} flexDirection="column">
@@ -326,106 +401,14 @@ export function registerReviewTools(on: On): void {
             <Text>{fit(`Fix: ${f.fix}`)}</Text>
             <Text>{fit(`${round.verdicts[f.id]?.stance ?? 'pending'}${round.verdicts[f.id] ? ': ' + round.verdicts[f.id]!.note : ''}`)}</Text>
             {round.verdicts[f.id]?.stance === 'unresolved' && !round.sent.includes(f.id) && <Box>
-              <Button key={`claude-${f.id}`} label={`Claude is right${round.decisions[f.id] === 'claude' ? ' (selected)' : ''}`} onPress={() =>
-                toggleDecision(review.id, round.round, f.id, 'claude')} />
-              <Button key={`gpt-${f.id}`} label={`GPT is right${round.decisions[f.id] === 'gpt' ? ' (selected)' : ''}`} onPress={() =>
-                toggleDecision(review.id, round.round, f.id, 'gpt')} />
+              <Button key={`claude:${review.id}:${round.round}:${f.id}`} label={`Claude is right${round.decisions[f.id] === 'claude' ? ' (selected)' : ''}`} onPress={() =>
+                changeDecision(s, review.id, round.round, f.id, 'claude')} />
+              <Button key={`gpt:${review.id}:${round.round}:${f.id}`} label={`GPT is right${round.decisions[f.id] === 'gpt' ? ' (selected)' : ''}`} onPress={() =>
+                changeDecision(s, review.id, round.round, f.id, 'gpt')} />
             </Box>}
           </Box>)}
-          {pending.length > 0 && <Button key="send" label={`Send decisions (${pending.length})`} onPress={async () => {
-            await syncSessionCurrent()
-            const token = currentToken()
-            const key = `${review.id}:${round.round}`
-            if (sending.has(key)) return
-            sending.add(key)
-            try {
-              const session = live.session
-              if (!ownedHereCurrent(review.id, session)) return
-              const current = live.reviews[review.id]
-              if (!current || current.active_round !== round.round) return
-              const active = roundOf(current)!
-              const decisions = (active.findings ?? []).filter(f =>
-                active.verdicts[f.id]?.stance === 'unresolved' && active.decisions[f.id] && !active.sent.includes(f.id))
-              if (!decisions.length) return
-              const text = `User arbitration on review ${review.id} round ${round.round}: ` + decisions.map(f =>
-                `${f.id} → ${active.decisions[f.id] === 'gpt' ? 'GPT is right: apply its fix' : 'Claude is right: keep as is'}`).join('; ') + '.'
-              if (session !== await $.session.id() || !isCurrent(token)) return
-              const submitted = await $.prompt.submit({ text })
-              if ('drop' in submitted && submitted.drop) {
-                if (session === live.session) $.ui.toast(`claudex: decisions not sent: ${submitted.drop}`)
-                return
-              }
-              if (session !== await $.session.id() || session !== live.session) return
-              changeReview(old => {
-                const latest = old[review.id]
-                if (!latest) return old
-                return { ...old, [review.id]: { ...latest, rounds: latest.rounds.map(item => {
-                  if (item.round !== round.round) return item
-                  const next = { ...item.decisions }
-                  for (const f of decisions) delete next[f.id]
-                  return { ...item, decisions: next, sent: [...new Set([...item.sent, ...decisions.map(f => f.id)])] }
-                }) } }
-              })
-            } finally { sending.delete(key) }
-          }} />}
-          {canRound && <Button key="round" label="Another round" onPress={async () => {
-            await syncSessionCurrent()
-            const token = currentToken()
-            const current = live.reviews[review.id]
-            if (!current || current.active_round !== round.round || current.running || current.launching) return
-            const active = roundOf(current)!
-            if (!active.findings) return
-            if (!active.session) { $.ui.toast('claudex: review session is unavailable for another round'); return }
-            const disputed = active.findings.filter(f => ['rebutted', 'unresolved'].includes(active.verdicts[f.id]?.stance ?? ''))
-            if (!disputed.length) return
-            const owner = live.session
-            if (!ownedHereCurrent(review.id, owner)) return
-            if (!live.on) { $.ui.toast('claudex is off'); return }
-            const op = nextOperation()
-            launching.add(op)
-            changeReview(old => {
-              const latest = old[review.id]
-              return !latest || latest.active_round !== round.round || latest.running || latest.launching ? old :
-                { ...old, [review.id]: { ...latest, launching: op } }
-            })
-            try {
-              const brief = disputed.map(f => `${f.id} (${active.verdicts[f.id]!.stance}): ${active.verdicts[f.id]!.note}`).join('\n')
-              const input = { artifact: brief, cwd: current.cwd, resume: active.session }
-              const permission = await gateCurrent(reviewTool, input)
-              if (!isCurrent(token)) return
-              if ('deny' in permission) { $.ui.toast(permission.deny); return }
-              if (!live.on || owner !== await $.session.id() || !isCurrent(token)) return
-              const request = startRequest($.plugin.root, { tier: 'adversary', brief, owner, cwd: current.cwd, resume: active.session })
-              const result = await $.process.run(request.argv, request.init)
-              if (result.exitCode !== 0) {
-                if (owner === live.session) $.ui.toast(result.stderr || 'claudex: another round failed')
-                return
-              }
-              const id = result.stdout.trim()
-              if (!idPattern.test(id)) {
-                if (owner === live.session) $.ui.toast('claudex-worker returned an invalid job id')
-                return
-              }
-              await syncSessionCurrent()
-              if (owner !== live.session) return
-              changeReview(old => {
-                const latest = old[review.id]
-                if (!latest || latest.launching !== op || latest.active_round !== round.round) return old
-                const nextRound = round.round + 1
-                return { ...old, [review.id]: { ...latest, rounds: [...latest.rounds, emptyRound(nextRound, id)], active_round: nextRound, running: true } }
-              })
-              await ownCurrent(id, 'adversary', review.id, owner)
-              rearmCurrent()
-            } catch (cause) { if (owner === live.session) $.ui.toast(`claudex: another round failed: ${String(cause)}`) }
-            finally {
-              launching.delete(op)
-              if (owner === live.session) changeReview(old => {
-                const latest = old[review.id]
-                return !latest || latest.launching !== op ? old : { ...old, [review.id]: { ...latest, launching: undefined } }
-              })
-              launchFinishedCurrent(op)
-            }
-          }} />}
+          {pending > 0 && <Button key={`send:${review.id}:${round.round}`} label={`Send decisions (${pending})`} onPress={() => sendDecisions($, s, review.id, round.round)} />}
+          {canRound && <Button key={`round:${review.id}:${round.round}`} label="Another round" onPress={() => {}} />}
         </Box>}
         <Button key="close" label="Close" role="dismiss" onPress={() => $.ui.close({ id: FINDINGS_PANE })} />
       </Box>
