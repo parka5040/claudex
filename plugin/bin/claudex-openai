@@ -787,7 +787,7 @@ def request(paths):
     if len(body) > BODY_LIMIT:
         raise Failure("OpenAI request body exceeds 32 MiB", 7)
     current = get_access(paths)
-    refreshed = emitted = terminal = False
+    refreshed = emitted = terminal = errored = False
     retry = 0
     while True:
         force_refresh = False
@@ -799,8 +799,12 @@ def request(paths):
                     pattern = secret_pattern()
                     for event in events(response):
                         kind = event.get("type")
-                        if isinstance(kind, str) and kind in TERMINAL_EVENTS:
-                            if terminal:
+                        if kind == "error":
+                            # It ends the response too, with or without response.failed after it. The mod
+                            # reports what it says, so it must not be hidden behind a framing error here.
+                            terminal = errored = True
+                        elif isinstance(kind, str) and kind in TERMINAL_EVENTS:
+                            if terminal and not errored:
                                 raise Failure("OpenAI SSE stream has more than one terminal event", 7)
                             terminal = True
                         try:

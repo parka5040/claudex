@@ -470,6 +470,18 @@ class HelperTest(unittest.TestCase):
                 out, _ = self.request()
                 self.assertEqual(out.splitlines(), [compact(x) for x in ordinary + [expected] + tail])
 
+    def test_06_error_event_ends_the_stream_and_reaches_the_mod(self):
+        self.seed()
+        error = {"type": "error", "code": "subscription_sharing_usage_limit_exceeded", "message": "Usage limit reached."}
+        failed = {"type": "response.failed", "response": {"error": {"code": "x", "message": "y"}}}
+        for events in ([DELTA, error], [DELTA, error, failed]):
+            self.server.on_request = lambda h, _: h.stream(b"".join(map(event, events)))
+            out, err = self.request()
+            self.assertEqual([json.loads(line) for line in out.splitlines()], events)
+            self.assertEqual(err, b"")
+        self.server.on_request = lambda h, _: h.stream(event(failed) + event(failed))
+        self.request(expected=7)
+
     def test_06_request_limits_and_disconnect(self):
         self.seed()
         self.request(data=b"x" * (32 * 1024 * 1024 + 1), expected=7)
