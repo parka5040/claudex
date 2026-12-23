@@ -1,5 +1,6 @@
 #!/bin/bash
 # claudex front end
+export PATH=/usr/local/bin:/usr/bin:/bin:/run/current-system/sw/bin
 set -euo pipefail
 umask 077
 
@@ -90,7 +91,7 @@ cmd_set() {
 # ---- helper -----------------------------------------------------------------
 
 # Preserve even trailing newlines in canonical path components.
-canonicalize() { IFS= read -r -d '' "$1" < <(PATH=/usr/bin:/bin realpath -z "$2" -- "$3" 2>/dev/null); }
+canonicalize() { IFS= read -r -d '' "$1" < <(realpath -z "$2" -- "$3" 2>/dev/null); }
 
 self_dir() {
     local script
@@ -102,7 +103,7 @@ helper_argv() {
     local dir python name
     IFS= read -r -d '' dir < <(self_dir) || die 127 "cannot locate claudex front end"
     [[ -f "$dir/claudex-openai" ]] || die 127 "claudex-openai not found beside claudex"
-    python=$(PATH=/usr/bin:/bin type -P python3) || python=$(type -P python3) || die 127 "python3 not found"
+    python=$(type -P python3) || die 127 "python3 not found"
     local -a allowed=(HOME XDG_CONFIG_HOME XDG_STATE_HOME CLAUDEX_STATE_DIR LANG CLAUDEX_TEST)
     if [[ ${CLAUDEX_TEST:-} == 1 ]]; then
         allowed+=(CLAUDEX_TEST_API CLAUDEX_TEST_AUTH CLAUDEX_TEST_BACKOFF)
@@ -123,7 +124,7 @@ exec_helper() { helper_argv "$@"; exec "${HELPER[@]}"; }
 PROBE_SECONDS=5
 helper_probe() {
     helper_argv "$@"
-    PATH=/usr/bin:/bin timeout -k 0.05s "$PROBE_SECONDS" "${HELPER[@]}" </dev/null
+    timeout -k 0.05s "$PROBE_SECONDS" "${HELPER[@]}" </dev/null
 }
 cached_models() {
     helper_probe models --cached | jq -ces '
@@ -200,9 +201,38 @@ cmd_request() {
 within() { [[ "$1" == "$2" || "$2" == / || "$1" == "$2/"* ]]; }
 overlap() { within "$1" "$2" || within "$2" "$1"; }
 cred_path() { canonicalize "$1" -m "$(config_root)"; }
+home_path() { [[ "${HOME:-}" == /* ]] && canonicalize "$1" -m "$HOME"; }
+
+check_auth_links() {
+    local rc=$1 auth="$2/auth.json" links
+    [[ -e "$auth" ]] || return 0
+    links=$(stat -Lc %h -- "$auth" 2>/dev/null) || die "$rc" "cannot check hard links for $auth"
+    if (( links > 1 )); then die "$rc" "$auth has multiple hard links; remove the other link or run /claudex login"; fi
+}
+
+require_pinned_cwd() {
+    local dir=$1 cmd=$2 changed_rc=$3 canonical
+    [[ "$dir" == /* ]] || die 2 "$cmd --cwd must be an absolute existing directory"
+    # Resolve even a dangling replacement so it is reported as a changed boundary.
+    canonicalize canonical -m "$dir" || die 2 "cannot resolve $cmd directory"
+    [[ "$dir" == "$canonical" ]] || die "$changed_rc" "$cmd --cwd is not its canonical path; refusing to use a changed directory"
+    [[ -d "$dir" ]] || die 2 "$cmd --cwd must be an absolute existing directory"
+}
+
+admit_cwd() {
+    local rc=$1 mode=$2 dir=$3 home=$4 cred=$5 self plugin
+    if [[ "$dir" == / ]] || within "$home" "$dir"; then die "$rc" "refusing /, HOME or an ancestor of HOME"; fi
+    if overlap "$dir" "$cred"; then die "$rc" "directory overlaps the claudex credential root"; fi
+    if [[ "$mode" == edit ]]; then
+        if ! IFS= read -r -d '' self < <(self_dir) || ! canonicalize plugin -e "$self/.."; then
+            die "$rc" "cannot resolve plugin root"
+        fi
+        if overlap "$dir" "$plugin"; then die "$rc" "edit directory overlaps the running claudex plugin"; fi
+    fi
+}
 
 cmd_check_cwd() {
-    local mode='' dir='' home cred self plugin
+    local mode='' dir='' home cred
     while [[ $# -ge 2 ]]; do
         case "$1" in
             --cwd) dir=$2 ;;
@@ -215,27 +245,21 @@ cmd_check_cwd() {
     if [[ "$dir" != /* || ! -d "$dir" ]] || ! canonicalize dir -e "$dir"; then
         die 3 "check-cwd requires an absolute existing directory"
     fi
-    if [[ "${HOME:-}" != /* ]] || ! canonicalize home -m "$HOME"; then die 3 "cannot resolve HOME"; fi
-    if [[ "$dir" == / ]] || within "$home" "$dir"; then die 3 "check-cwd refuses /, HOME or an ancestor of HOME"; fi
+    home_path home || die 3 "cannot resolve HOME"
     cred_path cred || die 3 "cannot resolve credential root"
-    if overlap "$dir" "$cred"; then die 3 "directory overlaps the claudex credential root"; fi
-    if [[ "$mode" == edit ]]; then
-        if ! IFS= read -r -d '' self < <(self_dir) || ! canonicalize plugin -e "$self/.."; then
-            die 3 "cannot resolve plugin root"
-        fi
-        if overlap "$dir" "$plugin"; then die 3 "edit directory overlaps the running claudex plugin"; fi
-    fi
+    check_auth_links 3 "$cred"
+    admit_cwd 3 "$mode" "$dir" "$home" "$cred"
     printf '%s\n' "$dir"
 }
 
 cmd_resolve() {
     [[ $# -eq 3 && "$1" == --cwd ]] || die 2 "usage: claudex resolve --cwd DIR PATH"
     local dir=$2 path=$3 resolved cred
-    [[ "$dir" == /* && -d "$dir" ]] || die 2 "resolve --cwd must be an absolute existing directory"
-    canonicalize dir -e "$dir" || die 2 "cannot resolve directory"
+    require_pinned_cwd "$dir" resolve 3
+    cred_path cred || die 2 "cannot resolve credential root"
+    check_auth_links 3 "$cred"
     [[ "$path" == /* ]] || path="$dir/$path"
     canonicalize resolved -m "$path" || die 2 "cannot resolve path"
-    cred_path cred || die 2 "cannot resolve credential root"
     if within "$resolved" "$cred"; then die 3 "PATH resolves inside the claudex credential root"; fi
     within "$resolved" "$dir" && return 0
     die 3 "PATH resolves outside DIR"
@@ -257,15 +281,14 @@ cmd_sandbox() {
             *) die 2 "unknown option: $1" ;;
         esac
     done
-    [[ "$dir" == /* && -d "$dir" ]] || die 2 "sandbox --cwd must be an absolute existing directory"
     [[ -n "$command" ]] || die 2 "sandbox requires a non-empty command"
-    canonicalize dir -e "$dir" || die 2 "cannot resolve sandbox directory"
-    [[ "${HOME:-}" == /* ]] || die 2 "sandbox requires an absolute HOME"
-    canonicalize home -m "$HOME" || die 2 "cannot resolve HOME"
-    if [[ "$dir" == / ]] || within "$home" "$dir"; then die 2 "sandbox refuses / or an ancestor of HOME"; fi
+    require_pinned_cwd "$dir" sandbox 126
+    home_path home || die 2 "cannot resolve HOME"
+    cred_path cred || die 2 "cannot resolve credential root"
+    check_auth_links 126 "$cred"
+    admit_cwd 2 edit "$dir" "$home" "$cred"
     canonicalize caller -e . || die 2 "cannot resolve caller directory"
     within "$caller" "$dir" || caller=$dir
-    cred_path cred || die 2 "cannot resolve credential root"
     if [[ ${CLAUDEX_TEST:-} == 1 && -n ${CLAUDEX_BWRAP+x} ]]; then
         bwrap=$CLAUDEX_BWRAP
     else

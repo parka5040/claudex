@@ -9,11 +9,14 @@ ROOT=$(cd -- "$(dirname -- "$0")/../.." && pwd -P) || exit 1
 cd -- "$TMP" || exit 1
 export HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/config" XDG_STATE_HOME="$TMP/state"
 CLI="$TMP/plugin/bin/claudex" LINK="$TMP/wrappers/claudex" HELPER="$TMP/plugin/bin/claudex-openai"
-mkdir -p -- "$HOME" "$XDG_CONFIG_HOME/claudex" "$XDG_STATE_HOME" "${CLI%/*}" "${LINK%/*}" "$TMP/fakebin" || exit 1
+WORK="$HOME/work" FAKEBIN="$HOME/work/fakebin"
+mkdir -p -- "$HOME" "$XDG_CONFIG_HOME/claudex" "$XDG_STATE_HOME" "${CLI%/*}" "${LINK%/*}" "$FAKEBIN" || exit 1
 cp -- "$ROOT/plugin/bin/claudex" "$CLI" || exit 1
 ln -s -- ../plugin/bin/claudex "$LINK" || exit 1
-printf '#!/bin/bash\nprintf "wrong Python\\n" >&2\nexit 9\n' > "$TMP/fakebin/python3"
-chmod +x "$TMP/fakebin/python3" || exit 1
+for name in jq grep realpath python3 timeout mktemp bwrap dirname mv mkdir stat; do
+    printf '#!/bin/bash\nprintf "%%s\\n" %q >> %q\nexit 9\n' "$name" "$WORK/path-sentinel" > "$FAKEBIN/$name"
+    chmod +x "$FAKEBIN/$name" || exit 1
+done
 cat > "$HELPER" <<'PY'
 import json
 import os
@@ -67,7 +70,7 @@ elif command == 'request' and not args:
 else:
     raise SystemExit('unexpected helper command')
 PY
-w() { /usr/bin/env -i HOME="$HOME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" PATH="$TMP/fakebin:/usr/bin:/bin" "$@"; }
+w() { /usr/bin/env -i HOME="$HOME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_STATE_HOME="$XDG_STATE_HOME" PATH="$FAKEBIN:/usr/bin:/bin" "$@"; }
 fails=0 checks=0
 check() { checks=$((checks+1)); if [[ "$2" != "$3" ]]; then fails=$((fails+1)); printf '    FAIL: %s: got %q, want %q\n' "$1" "$2" "$3"; fi; }
 contains() { check "$1" "$( [[ "$2" == *"$3"* ]] && printf yes )" yes; }
@@ -77,7 +80,7 @@ printf '  helper location, argv, isolated Python and environment\n'
 out=$(w CLAUDEX=off CLAUDEX_TEST=1 CLAUDEX_TEST_API=http://127.0.0.1:1234 CLAUDEX_TEST_AUTH=http://127.0.0.1:1235 \
     CLAUDEX_TEST_BACKOFF='' CLAUDEX_STATE_DIR="$TMP/custom-state" LANG=C.UTF-8 DISPLAY=:9 WAYLAND_DISPLAY='' \
     XAUTHORITY="$TMP/display-authority" DBUS_SESSION_BUS_ADDRESS=example XDG_RUNTIME_DIR="$TMP/runtime" BROWSER=example-browser \
-    PYTHONPATH="$TMP/fakebin" NOT_ALLOWED=example "$LINK" login --no-browser)
+    PYTHONPATH="$FAKEBIN" NOT_ALLOWED=example "$LINK" login --no-browser)
 check 'login through symlink exit' "$?" 0
 check 'login output is untouched' "$out" $'URL http://127.0.0.1/example\nOK signed in'
 check 'login argv and exact allowlisted environment' "$(jq -r --arg home "$HOME" --arg config "$XDG_CONFIG_HOME" --arg state "$XDG_STATE_HOME" --arg tmp "$TMP" '
@@ -197,6 +200,12 @@ check 'configured adversary family admitted; helper exit preserved' "$?" 5
 check 'request never forwards tier to helper' "$(jq -c '.argv' helper.log)" '["request"]'
 check 'request preserves stdin and stdout' "$out" $'ready\ndata'
 check 'request preserves stderr' "$(< request.err)" 'stub diagnostic'
+: > helper.log
+out=$(w CLAUDEX_ADVERSARY_MODEL=gpt-astra "$LINK" request --tier terra <<< 'data' 2>request.err)
+check 'stored family still admitted after adversary model changes' "$?" 5
+check 'stored family request reaches helper' "$(jq -c '.argv' helper.log)" '["request"]'
+out=$(w CLAUDEX_TIERS=luna CLAUDEX_ADVERSARY_MODEL=gpt-luna "$LINK" request --tier terra 2>&1)
+check 'stored family still subject to current tier policy' "$?" 11
 
 printf '  request execs helper for live stdout, binary stdin and direct signals\n'
 python3 -I - "$LINK" <<'PY'
@@ -232,6 +241,19 @@ with subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.P
             proc.kill()
 PY
 check 'streaming and signals' "$?" 0
+rm -f -- helper-mode
+
+printf '  host commands ignore executables in the workspace PATH\n'
+out=$(w "$LINK" set CLAUDEX_MAX_PARALLEL 3); check 'set ignores workspace PATH' "$?" 0
+out=$(w "$LINK" config); contains 'config preserves the pre-existing policy' "$out" 'CLAUDEX_TIERS=luna,terra'
+contains 'config prints the setting' "$out" 'CLAUDEX_MAX_PARALLEL=3'
+out=$(w "$LINK" status); contains 'text status uses system jq and Python' "$out" 'signed in (3 days left)'
+out=$(w "$LINK" status --json); check 'JSON status uses system jq and Python' "$(jq -r .login.state <<< "$out")" ok
+out=$(w "$LINK" policy-line); contains 'policy-line uses system jq and timeout' "$out" 'terra=gpt-6.1-terra'
+w "$LINK" resolve --cwd "$WORK" missing; check 'resolve uses system realpath' "$?" 0
+out=$(w "$LINK" check-cwd --mode edit --cwd "$WORK"); check 'check-cwd uses system realpath' "$out" "$WORK"
+out=$(w "$LINK" request --tier terra <<< 'data' 2>request.err); check 'request uses system Python' "$?" 5
+check 'no workspace executable ran' "$( [[ ! -e "$WORK/path-sentinel" ]] || printf '%s' "$(< "$WORK/path-sentinel")" )" ''
 
 printf '  %s checks, %s failures\n' "$checks" "$fails"
 exit $((fails > 0))

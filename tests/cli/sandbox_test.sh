@@ -111,7 +111,7 @@ for dir in relative "$TMP/missing" "$WORK/existing"; do
 done
 
 printf '  sandbox refuses unsafe directories, empty commands and failed setup\n'
-for dir in relative "$TMP/missing" / "$HOME" "$TMP" "$TMP/.."; do
+for dir in relative "$TMP/missing" / "$HOME" "$TMP" "${TMP%/*}"; do
     w "$LINK" sandbox --cwd "$dir" -c true >/dev/null 2>&1; check "refuse directory $dir" "$?" 2
 done
 sbx '' >/dev/null 2>&1; check 'refuse empty command' "$?" 2
@@ -144,6 +144,75 @@ contains 'credential tmpfs is placed after toolchain and cwd binds and made read
     "--ro-bind"$'\n'"$HOME/.local/bin"$'\n'"$HOME/.local/bin"$'\n--bind\n'"$WORK"$'\n'"$WORK"$'\n--dir\n'"$XDG_CONFIG_HOME/claudex"$'\n--remount-ro\n'"$HOME"$'\n--tmpfs\n'"$XDG_CONFIG_HOME/claudex"$'\n--remount-ro\n'"$XDG_CONFIG_HOME/claudex"$'\n--unshare-all'
 out=$(w XDG_CONFIG_HOME="$TMP/absent_config" CLAUDEX_TEST=1 CLAUDEX_BWRAP="$TMP/bwrap-stub" "$LINK" sandbox --cwd "$WORK" -c true)
 check 'absent credential root is not mountable' "$( [[ "$out" == *"$TMP/absent_config/claudex"* ]] && printf yes )" ''
+
+printf '  sandbox host setup ignores executables in the workspace PATH\n'
+fakepath="$WORK/fakebin" sandbox_path="$WORK/fakebin:/usr/bin:/bin"
+mkdir -p -- "$fakepath" || exit 1
+for name in jq grep realpath python3 timeout mktemp bwrap dirname mv mkdir stat; do
+    printf '#!/bin/bash\nprintf "%%s\\n" %q >> %q\nexit 9\n' "$name" "$WORK/path-sentinel" > "$fakepath/$name"
+    chmod +x "$fakepath/$name" || exit 1
+done
+out=$(w PATH="$sandbox_path" CLAUDEX_TEST=1 CLAUDEX_BWRAP="$TMP/bwrap-stub" "$LINK" sandbox --cwd "$WORK" -c true 2>err)
+check 'sandbox completes setup under an untrusted caller PATH' "$?" 0
+check 'sandbox setup ran no workspace executable' "$( [[ ! -e "$WORK/path-sentinel" ]] || printf '%s' "$(< "$WORK/path-sentinel")" )" ''
+rm -f -- "$WORK/path-sentinel"
+
+printf '  resolve and sandbox reject a changed or noncanonical pinned directory\n'
+mkdir -- "$WORK/nested" || exit 1
+pinned=$(w "$LINK" check-cwd --mode edit --cwd "$WORK/nested") || exit 1
+mv -- "$WORK/nested" "$WORK/nested-original" || exit 1
+ln -s -- "$TMP/outside-dir" "$pinned" || exit 1
+ln -s -- "$TMP/missing" "$WORK/dangling" || exit 1
+for dir in "$pinned" "$WORK/dangling" "$WORK/."; do
+    out=$(w "$LINK" resolve --cwd "$dir" missing 2>err)
+    check 'resolve refuses the noncanonical cwd' "$?" 3
+    contains 'resolve explains cwd is not canonical' "$(< err)" 'not its canonical path'
+    out=$(w CLAUDEX_TEST=1 CLAUDEX_BWRAP="$TMP/bwrap-stub" "$LINK" sandbox --cwd "$dir" -c true 2>err)
+    check 'sandbox refuses the noncanonical cwd' "$?" 126
+    contains 'sandbox explains cwd is not canonical' "$(< err)" 'not its canonical path'
+    check 'sandbox did not invoke bwrap' "$out" ''
+done
+printf '  sandbox repeats edit-mode admission\n'
+for dir in "$PLUGIN" "$PLUGIN/bin" "$TMP/installed" "$XDG_CONFIG_HOME" "$XDG_CONFIG_HOME/claudex"; do
+    out=$(w CLAUDEX_TEST=1 CLAUDEX_BWRAP="$TMP/bwrap-stub" "$LINK" sandbox --cwd "$dir" -c true 2>err)
+    check 'sandbox refuses overlap' "$?" 2
+    contains 'sandbox explains overlap' "$(< err)" 'overlaps the'
+    check 'sandbox did not invoke bwrap' "$out" ''
+done
+# Even an otherwise unrelated workspace can become unsafe if XDG_CONFIG_HOME changes.
+mkdir -p -- "$WORK/config/claudex" || exit 1
+out=$(w XDG_CONFIG_HOME="$WORK/config" CLAUDEX_TEST=1 CLAUDEX_BWRAP="$TMP/bwrap-stub" "$LINK" sandbox --cwd "$WORK" -c true 2>err)
+check 'sandbox refuses a cwd containing CRED' "$?" 2
+contains 'sandbox explains CRED overlap' "$(< err)" 'overlaps the claudex credential root'
+check 'sandbox did not invoke bwrap' "$out" ''
+
+printf '  confinement refuses multiply linked auth.json until the other link is removed\n'
+auth="$XDG_CONFIG_HOME/claudex/auth.json"
+: > "$auth" || exit 1
+ln -- "$auth" "$WORK/auth-link" || exit 1
+for mode in read edit; do
+    out=$(w "$LINK" check-cwd --mode "$mode" --cwd "$WORK" 2>err)
+    check "$mode admission rejects multiply linked auth.json" "$?" 3
+    check 'admission does not print a cwd' "$out" ''
+    contains 'admission names auth.json' "$(< err)" "$auth"
+    contains 'admission suggests recovery' "$(< err)" 'remove the other link or run /claudex login'
+done
+out=$(w "$LINK" resolve --cwd "$WORK" unrelated 2>err)
+check 'resolve refuses even an unrelated path while auth.json is multiply linked' "$?" 3
+contains 'resolve names auth.json' "$(< err)" "$auth"
+contains 'resolve suggests recovery' "$(< err)" 'remove the other link or run /claudex login'
+out=$(w CLAUDEX_TEST=1 CLAUDEX_BWRAP="$TMP/bwrap-stub" "$LINK" sandbox --cwd "$WORK" -c true 2>err)
+check 'sandbox refuses multiply linked auth.json' "$?" 126
+contains 'sandbox names auth.json' "$(< err)" "$auth"
+contains 'sandbox suggests recovery' "$(< err)" 'remove the other link or run /claudex login'
+check 'sandbox did not invoke bwrap' "$out" ''
+rm -- "$WORK/auth-link" || exit 1
+out=$(w "$LINK" check-cwd --mode edit --cwd "$WORK")
+check 'admission works when auth.json has one link' "$out" "$WORK"
+w "$LINK" resolve --cwd "$WORK" unrelated; check 'resolve works when auth.json has one link' "$?" 0
+w CLAUDEX_TEST=1 CLAUDEX_BWRAP="$TMP/bwrap-stub" "$LINK" sandbox --cwd "$WORK" -c true >/dev/null
+check 'sandbox works when auth.json has one link' "$?" 0
+rm -- "$auth" || exit 1
 
 bwrap=''
 for candidate in /usr/bin/bwrap /bin/bwrap; do
@@ -200,7 +269,7 @@ out=$(sbx 'ls -A /run' 2>err); check '/run listing exit' "$?" 0
 check '/run is empty' "$out" ''
 
 printf '  sandbox masks existing credentials last and leaves an unwritable directory\n'
-configs=('' "$HOME/.local/bin/config" "$WORK/config" "$XDG_CONFIG_HOME")
+configs=('' "$HOME/.local/bin/config" "$XDG_CONFIG_HOME")
 if [[ -n "$ESCAPE_DIR" && $(realpath -e -- "$ESCAPE_DIR") != /tmp/* ]]; then configs+=("$ESCAPE_DIR"); fi
 for config in "${configs[@]}"; do
     cred="${config:-$HOME/.config}/claudex"
@@ -216,20 +285,16 @@ ln -s -- "$XDG_CONFIG_HOME" "$HOME/.cache" || exit 1
 out=$(sbx 'test ! -e "$HOME/.cache/claudex/sentinel"' 2>err); check 'toolchain symlink cannot alias CRED' "$?" 0
 
 printf '  sandbox restores PATH only inside and uses trusted bwrap and a private network namespace\n'
-fakepath="$WORK/fakebin" sandbox_path="$WORK/fakebin:/usr/bin:/bin"
-mkdir -p -- "$fakepath" || exit 1
-printf '%s\n' '#!/bin/bash' "printf executed > $(quote "$WORK/fake-bwrap-ran")" 'exit 1' > "$fakepath/bwrap"
-chmod +x "$fakepath/bwrap" || exit 1
 out=$(w "$LINK" sandbox --cwd "$WORK" --path "$sandbox_path" -c 'printf %s "$PATH"' 2>err); check '--path exit' "$?" 0
 check '--path reaches command' "$out" "$sandbox_path"
 out=$(sbx 'printf %s "$PATH"' 2>err); check 'default PATH command exit' "$?" 0
 check 'default sandbox PATH' "$out" /usr/bin:/bin
 w CLAUDEX_BWRAP="$fakepath/bwrap" PATH="$sandbox_path" "$LINK" sandbox --cwd "$WORK" -c true 2>err
 check 'direct launch ignores fake bwrap on PATH and override without test mode' "$?" 0
-check 'direct launch did not execute fake bwrap' "$( [[ -e "$WORK/fake-bwrap-ran" ]] && printf yes )" ''
+check 'direct launch did not execute fake bwrap' "$( [[ -e "$WORK/path-sentinel" ]] && printf yes )" ''
 /usr/bin/env -i HOME="$HOME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" PATH=/usr/bin:/bin /bin/bash "$LINK" sandbox --cwd "$WORK" --path "$sandbox_path" -c true 2>err
 check 'production launch ignores fake bwrap' "$?" 0
-check 'production launch did not execute fake bwrap' "$( [[ -e "$WORK/fake-bwrap-ran" ]] && printf yes )" ''
+check 'production launch did not execute fake bwrap' "$( [[ -e "$WORK/path-sentinel" ]] && printf yes )" ''
 outer_net=$(readlink /proc/self/ns/net)
 inner_net=$(sbx 'readlink /proc/self/ns/net' 2>err); check 'sandbox can inspect own network namespace' "$?" 0
 check 'sandbox network namespace is different' "$( [[ -n "$outer_net" && -n "$inner_net" && "$outer_net" != "$inner_net" ]] && printf yes )" yes
