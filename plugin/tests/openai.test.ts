@@ -316,6 +316,20 @@ test('reports only the single-line upstream code and message, rejects malformed 
     .toThrow(/^invalid_prompt: Denied$/)
 })
 
+test('shows a refusal as text, streamed or only in the finished message', () => {
+  const item = { type: 'message', content: [{ type: 'refusal', refusal: 'I cannot do that.' }] }
+  for (const events of [
+    [{ type: 'response.refusal.delta', output_index: 0, delta: 'I cannot do that.' }, { type: 'response.output_item.done', output_index: 0, item }],
+    [{ type: 'response.output_item.done', output_index: 0, item }],
+  ]) {
+    const r = createReducer()
+    const chunks = [...events, { type: 'response.completed', response: {} }].flatMap(e => reduce(JSON.stringify(e), r))
+    expect(chunks).toEqual([{ kind: 'text', index: 0, text: 'I cannot do that.' }])
+    expect(r.answer).toBe('I cannot do that.')
+    expect(r.stopReason).toBe('end_turn')
+  }
+})
+
 test('accumulates 30 MB of text from 100,000 events without duplicating deltas', () => {
   const r = createReducer()
   const fragment = 'ab'.repeat(150)

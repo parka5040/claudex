@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/claudex-worker\" policy-line",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/claudex\" policy-line",
             "timeout": 5
           }
         ]

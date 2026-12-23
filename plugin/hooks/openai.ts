@@ -308,7 +308,8 @@ function finishItem(r: Reducer, state: StreamState, output: number, item: Item):
       const text: string[] = []
       for (const value of parts) {
         const part = record(value)
-        if (typeof part?.text === 'string' && part.text) text.push(part.text)
+        const said = part?.type === 'refusal' ? part.refusal : part?.text
+        if (typeof said === 'string' && said) text.push(said)
       }
       if (text.length) chunks = emitText(state, output, thinking ? 'thinking' : 'text', text.join(thinking ? '\n\n' : ''))
     }
@@ -378,9 +379,10 @@ export function reduce(line: string, r: Reducer): Chunk[] {
       return []
     }
     case 'response.output_text.delta':
+    case 'response.refusal.delta':
     case 'response.reasoning_summary_text.delta':
       if (typeof event.delta === 'string' && event.delta) {
-        return emitText(state, outputIndex(event), type === 'response.output_text.delta' ? 'text' : 'thinking', event.delta)
+        return emitText(state, outputIndex(event), type === 'response.reasoning_summary_text.delta' ? 'thinking' : 'text', event.delta)
       }
       return []
     case 'response.reasoning_summary_part.added': {

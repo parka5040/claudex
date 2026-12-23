@@ -1,124 +1,130 @@
-import type { EngineInterface, On } from 'claude-code'
-import type { ClaudexJob, ClaudexStatus } from '../types/index.d.ts'
-import { FINDINGS_PANE } from './adversary.tsx'
-import { activateCurrent, live, policyChangedCurrent, selectReview, syncSessionCurrent } from './jobs.ts'
+import type { CommandRunResult, EngineInterface, On, ProcessSpawnChunk, ProcessSpawnResult, HookStream, Timer } from 'claude-code'
+import { firstLine, loginArgv, logoutArgv, policyDescriptions, policyKeys, setRequest } from './cli.ts'
 import { WORKERS_PANE } from './panes.tsx'
-import { jobsRequest, parseJobs, parseStatus, setRequest, statusRequest } from './worker.ts'
+import { isCurrent, live, onSessionReady, refreshStatus, syncSessionCurrent } from './session.ts'
+import type { ClaudexStatus } from '../types/index.d.ts'
 
-async function getStatus($: EngineInterface): Promise<ClaudexStatus> {
-  const request = statusRequest($.plugin.root)
-  return parseStatus(await $.process.run(request.argv, request.init))
-}
-async function listJobs($: EngineInterface, limit: number): Promise<ClaudexJob[]> {
-  const request = jobsRequest($.plugin.root, { limit })
-  return parseJobs(await $.process.run(request.argv, request.init))
-}
-async function setKey($: EngineInterface, key: string, value: string) {
-  const request = setRequest($.plugin.root, key, value)
-  return $.process.run(request.argv, request.init)
-}
+const usage = 'Usage: /claudex [status|config [KEY VALUE]|login|logout|workers]'
+const header = 'Key                       Effective                Source  Meaning'
+const loginText = (text: string): CommandRunResult => ({ text, isTextDisplayOnly: true })
+const policyLine = (s: ClaudexStatus, key: string): string =>
+  `${key.padEnd(25)} ${(s.policy[key] ?? '?').padEnd(24)} ${s.policy_sources[key] ?? '?'}  ${policyDescriptions[key]}`
 
-export function registerCommands(on: On): void {
-  on('command.run', { command: 'claudex' }, ($, e) => command($, e.args))
+type Login = { reply: Promise<CommandRunResult>; cancelled: boolean; cancel: () => void }
+let pending: Login | undefined
+function login($: EngineInterface): Promise<CommandRunResult> {
+  if (pending) return pending.cancelled ? Promise.resolve(loginText('claudex: previous sign-in is ending; retry shortly')) : pending.reply
+  let resolve!: (answer: CommandRunResult) => void
+  const reply = new Promise<CommandRunResult>(done => { resolve = done })
+  let child: HookStream<ProcessSpawnChunk, ProcessSpawnResult> | undefined
+  let timer: Timer | undefined, hadUrl = false
+  const attempt: Login = { reply, cancelled: false, cancel() {
+    if (attempt.cancelled) return
+    attempt.cancelled = true
+    timer?.cancel()
+    resolve(loginText('claudex: sign-in cancelled'))
+    if (child) void child.return({ code: null, signal: 'SIGTERM' }).catch(() => {})
+  } }
+  pending = attempt
+  const session = live.session
+  const toast = (text: string) => { if (!attempt.cancelled && live.session === session) $.ui.toast(text) }
+  void (async () => {
+    try {
+      timer = $.clock.after(600_000, () => {
+        toast('claudex: sign-in timed out')
+        resolve(loginText('claudex: sign-in timed out'))
+        attempt.cancel()
+      })
+      child = $.process.spawn({ argv: loginArgv($.plugin.root) })
+      const exitResult = child.result
+      void exitResult.catch(() => {})
+      let first = '', lineRead = false
+      for await (const chunk of child) {
+        if (attempt.cancelled) break
+        if (chunk.stream !== 'stdout' || lineRead) continue // Keep draining both pipes after the URL.
+        first += chunk.text
+        const end = first.indexOf('\n')
+        if (end === -1 && first.length <= 8192) continue
+        lineRead = true
+        const url = end >= 0 && end <= 8192 ? firstLine(first).match(/^URL (https:\/\/\S+)$/)?.[1] : undefined
+        first = ''
+        if (url) {
+          hadUrl = true
+          resolve(loginText(`Open this URL to sign in with ChatGPT:\n${url}`))
+        }
+      }
+      if (attempt.cancelled) return
+      const exit = await exitResult
+      if (attempt.cancelled) return
+      const text = hadUrl && exit.code === 0 ? 'claudex: signed in' : exit.code === 6 ? 'claudex: sign-in declined' : 'claudex: sign-in failed'
+      resolve(loginText(text))
+      toast(text)
+      if (session === live.session) void refreshStatus($).catch(() => {})
+    } catch {
+      resolve(loginText('claudex: sign-in failed'))
+      toast('claudex: sign-in failed')
+    } finally {
+      timer?.cancel()
+      if (pending === attempt) pending = undefined
+    }
+  })()
+  return reply
 }
-
-const descriptions: Record<string, string> = {
-  CLAUDEX: 'master switch',
-  CLAUDEX_DELEGATION: 'on-request, suggest, auto, off',
-  CLAUDEX_ADVERSARY: 'on-request, plans, plans+diffs, off',
-  CLAUDEX_TIERS: 'enabled worker tiers',
-  CLAUDEX_DEFAULT_WORKER: 'default worker tier',
-  CLAUDEX_ADVERSARY_MODEL: 'adversary model',
-  CLAUDEX_MAX_PARALLEL: '1-16; extra workers queue',
-  CLAUDEX_WORKER_MODE: 'edit or read; yolo is per call only',
+async function logout($: EngineInterface): Promise<CommandRunResult> {
+  pending?.cancel()
+  const result = await $.process.run(logoutArgv($.plugin.root), { timeoutMs: 60_000 })
+  await refreshStatus($).catch(() => {})
+  return loginText(result.exitCode === 0 ? firstLine(result.stdout) : firstLine(result.stderr) || 'claudex: sign-out failed')
 }
-const keys = Object.keys(descriptions)
-const usage = 'Usage: /claudex [status|config [KEY VALUE]|workers|findings [JOB]]'
-
-function policyLine(s: ClaudexStatus, key: string): string {
-  return `${key.padEnd(25)} ${String(s.policy[key] ?? '?').padEnd(24)} ${s.policy_sources[key] ?? '?'}  ${descriptions[key]}`
+async function showStatus($: EngineInterface): Promise<CommandRunResult> {
+  const status = await refreshStatus($)
+  const models = status.models
+  return { text: [header, ...policyKeys.map(key => policyLine(status, key)),
+    `ChatGPT sign-in: ${status.login.state}${status.login.days_left === null ? '' : ` (${status.login.days_left} days left)`}`,
+    'Usage: https://chatgpt.com/settings/usage',
+    ...(models ? [`Models: ${Object.entries(models.models).map(([tier, model]) => `${tier}=${model.slug}`).join(' ')} (${models.source})`] : []),
+    ...status.deprecations].join('\n') }
 }
-async function synchronize($: EngineInterface, status: ClaudexStatus): Promise<void> {
-  if ((status.policy.CLAUDEX === 'on') !== live.on) await activateCurrent()
-  else {
-    const previous = live.status?.policy
-    live.status = status
-    await $.state.set({ plugin: 'claudex', key: 'status' } as const, status)
-    if (status.policy.CLAUDEX_WORKER_MODE !== previous?.CLAUDEX_WORKER_MODE ||
-      status.policy.CLAUDEX_TIERS !== previous?.CLAUDEX_TIERS) await policyChangedCurrent()
+async function showConfig($: EngineInterface, args: string[]): Promise<CommandRunResult> {
+  if (!args.length) {
+    const status = await refreshStatus($)
+    return { text: [header, ...policyKeys.map(key => policyLine(status, key))].join('\n') }
   }
-}
-
-async function showStatus($: EngineInterface) {
-  const [status, jobs] = await Promise.all([getStatus($), listJobs($, 5)])
-  await synchronize($, status)
-  return { text: [
-    'Key                       Effective                Source  Meaning',
-    ...keys.map(key => policyLine(status, key)),
-    `Proxy: ${status.proxy.up ? status.proxy.ours ? 'running' : 'port taken' : 'stopped'} (${status.proxy.port})`,
-    `Plan: ${status.plan ? `${status.plan.used_pct}% (${status.plan.limit}, ${status.plan.age_s}s old)` : 'unknown'}`,
-    ...(status.models ? [`Models: luna=${status.models.luna} sol=${status.models.sol} astra=${status.models.astra} terra=${status.models.terra} (${status.models.source})`] : []),
-    ...status.deprecations,
-    'Recent jobs:',
-    ...jobs.slice(0, 5).map(job => `${job.id}  ${job.tier ?? '?'}  ${job.model ?? '?'}  ${job.state}`),
-  ].join('\n') }
-}
-async function showConfig($: EngineInterface, args: string[]) {
-  if (args.length === 0) {
-    const status = await getStatus($)
-    await synchronize($, status)
-    return { text: ['Key                       Effective                Source  Meaning', ...keys.map(key => policyLine(status, key))].join('\n') }
-  }
-  if (args.length !== 2 || !keys.includes(args[0] ?? '')) return { text: usage }
+  if (args.length !== 2 || !policyKeys.includes(args[0] ?? '')) return { text: usage }
   const [key, value] = args as [string, string]
-  const before = await getStatus($)
-  const result = await setKey($, key, value)
-  if (result.exitCode !== 0) {
-    await synchronize($, before)
-    return { text: result.stderr || `claudex-worker set failed (${result.exitCode})` }
-  }
-  const after = await getStatus($)
-  await synchronize($, after)
-  if (after.policy[key] !== before.policy[key]) return {
-    text: policyLine(after, key),
-    context: [`claudex policy changed: ${key}=${after.policy[key]}. This overrides the session-start policy line for the rest of this session.`],
-  }
-  if (after.policy_sources[key] === 'env') return {
-    text: `${key}=${value} stored in the config file, but this session's environment sets ${key}=${after.policy[key]} which wins; it takes effect in a new session without that variable.`,
-  }
+  const before = await refreshStatus($)
+  const request = setRequest($.plugin.root, key, value)
+  const result = await $.process.run(request.argv, request.init)
+  if (result.exitCode !== 0) return { text: firstLine(result.stderr) || `claudex: set exited ${result.exitCode}` }
+  const after = await refreshStatus($)
+  if (after.policy[key] !== before.policy[key]) return { text: policyLine(after, key),
+    context: [`claudex policy changed: ${key}=${after.policy[key]}. This overrides the session-start policy line for the rest of this session.`] }
+  if (after.policy_sources[key] === 'env') return { text:
+    `${key}=${value} stored in the config file, but this session's environment sets ${key}=${after.policy[key]} which wins; it takes effect in a new session without that variable.` }
   return { text: policyLine(after, key) }
 }
-async function showWorkers($: EngineInterface) {
-  await $.ui.open({ id: WORKERS_PANE, title: 'claudex workers' })
-  return { text: 'Workers pane opened.' }
-}
-async function showFindings($: EngineInterface, args: string[]) {
-  if (args.length > 1) return { text: usage }
-  const reviews = live.reviews
-  const wanted = args[0]
-  const id = wanted ? (reviews[wanted] ? wanted : Object.values(reviews).find(review =>
-    review.rounds.some(round => round.job === wanted))?.id) : Object.keys(reviews).at(-1)
-  if (wanted && !id) return { text: `Unknown review ${wanted}.` }
-  selectReview(id ?? null)
-  await $.ui.open({ id: FINDINGS_PANE, title: 'claudex adversary review' })
-  return { text: 'Findings pane opened.' }
-}
 
-export const subcommands: Record<string, ($: EngineInterface, args: string[]) => Promise<{ text: string; context?: string[] }>> = {
-  status: showStatus, config: showConfig, workers: showWorkers, findings: showFindings,
-}
-
-export async function command($: EngineInterface, args: string): Promise<{ text: string; context?: string[] }> {
-  const parts = args.trim().split(/\s+/).filter(Boolean)
-  const name = parts.shift() ?? 'status'
-  try {
-    await syncSessionCurrent()
-    if (name === 'status') return await showStatus($)
-    if (name === 'config') return await showConfig($, parts)
-    if (name === 'workers') return await showWorkers($)
-    if (name === 'findings') return await showFindings($, parts)
-    return { text: usage }
-  } catch (error) {
-    return { text: `claudex: ${String(error)}` }
-  }
+// Task 4b can add findings to the same command without a second command.run hook.
+let findings: ((args: string[], open: () => Promise<unknown>) => Promise<CommandRunResult>) | undefined
+export function onFindingsCommand(fn: NonNullable<typeof findings>): void { findings = fn }
+export function registerCommands(on: On): void {
+  onSessionReady(() => { pending?.cancel() })
+  on('command.run', { command: 'claudex' }, async ($, e) => {
+    const [name = 'status', ...args] = e.args.trim().split(/\s+/).filter(Boolean)
+    try {
+      const gen = await syncSessionCurrent()
+      if (!isCurrent(gen)) return { text: 'claudex: session changed; retry the command' }
+      if (name === 'config') return await showConfig($, args)
+      if (name === 'findings' && findings) return await findings(args, () => $.ui.open({ id: 'claudex-findings', title: 'claudex adversary review' }))
+      if (args.length) return { text: usage }
+      if (name === 'status') return await showStatus($)
+      if (name === 'login') return await login($)
+      if (name === 'logout') return await logout($)
+      if (name === 'workers') {
+        await $.ui.open({ id: WORKERS_PANE, title: 'claudex workers' })
+        return { text: 'Workers pane opened.' }
+      }
+      return { text: usage }
+    } catch (error) { return { text: `claudex: ${error instanceof Error ? error.message : 'command failed'}` } }
+  })
 }

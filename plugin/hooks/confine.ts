@@ -1,7 +1,12 @@
 import type { EngineInterface, On, ToolCallResult } from 'claude-code'
-import { agentFor, lookupAgent } from './agents.ts'
-import { resolveRequest, sandboxCommand } from './worker.ts'
+import { runFor, touch } from './agents.ts'
+import type { Run } from './agents.ts'
+import { settleGptCall } from './approve.ts'
+import { resolveRequest, sandboxCommand } from './cli.ts'
+import { recordToolResult } from './history.ts'
 
+type Event = { agentId?: string; tool: string; tool_use_id: string }
+const deny = (text: string) => ({ deny: `claudex: ${text}` })
 function normalized(path: string): string[] {
   const parts: string[] = []
   for (const part of path.split('/')) {
@@ -12,73 +17,74 @@ function normalized(path: string): string[] {
   return parts
 }
 export function insideCwd(cwd: string, path: string): boolean {
-  const home = normalized(cwd)
-  const target = normalized(path.startsWith('/') ? path : `${cwd}/${path}`)
-  return home.every((part, index) => target[index] === part)
+  const root = normalized(cwd), target = normalized(path.startsWith('/') ? path : `${cwd}/${path}`)
+  return root.every((part, index) => target[index] === part)
 }
-async function refusal($: EngineInterface, agentId: string | undefined, tool: string, path: string | undefined,
-  pattern?: string): Promise<{ deny: string } | null> {
-  if (!agentId) return null
-  let agent = agentFor(agentId)
-  if (!agent) {
-    const lookup = await lookupAgent({ agent: { list: () => $.agent.list() } } as EngineInterface, agentId)
-    if (lookup.kind === 'unknown') return { deny: `claudex: could not classify agent ${agentId}; retry` }
-    if (lookup.kind === 'foreign') return null
-    agent = lookup.agent
+function settle(run: Run, id: string, e: Event, result: ToolCallResult): ToolCallResult {
+  if (runFor(id) === run) {
+    settleGptCall(e.tool_use_id, id, e.tool)
+    if (run.history) recordToolResult(run.history, e.tool_use_id, result)
   }
-  if (agent.cwd === null) return { deny: `claudex: confinement metadata unavailable for ${agentId}` }
-  if (agent.mode === 'read' && (tool === 'Write' || tool === 'Edit')) return { deny: `claudex: ${tool} is not available to read-only GPT agents` }
-  if (!insideCwd(agent.cwd, path ?? agent.cwd)) return { deny: `claudex: ${tool} outside ${agent.cwd} refused` }
-  if (tool === 'Glob' && pattern && (pattern.startsWith('/') || pattern.split('/').includes('..'))) {
-    return { deny: 'claudex: Glob pattern must stay inside the agent cwd' }
-  }
+  return result
+}
+async function guard<T extends Event>($: EngineInterface, e: T, next: (e: T) => Promise<ToolCallResult>,
+  handle: (run: Run, forward: (e: T) => Promise<ToolCallResult>) => ToolCallResult | Promise<ToolCallResult>): Promise<ToolCallResult> {
+  const id = e.agentId
+  const run = id && runFor(id)
+  if (!run || !id) return next(e)
+  let result: ToolCallResult
   try {
-    const request = resolveRequest($.plugin.root, agent.cwd, path ?? agent.cwd)
-    const result = await $.process.run(request.argv, request.init)
-    if (result.exitCode === 0) return null
-    if (result.exitCode === 3) return { deny: `claudex: ${tool} target resolves outside ${agent.cwd}` }
-  } catch { /* A failed resolver must never approve a host file operation. */ }
-  return { deny: `claudex: could not verify ${tool} path` }
+    touch(run)
+    if (run.agent.workflow) touch(run, await $.clock.now())
+    if (run.prepare) await run.prepare
+    if (runFor(id) !== run || !run.slot || run.agent.cwdError) result = deny('agent confinement metadata is unavailable')
+    else result = await handle(run, args => runFor(id) === run && run.slot ? next(args) : Promise.resolve(deny('agent run ended')))
+  } catch { result = deny('confinement check or tool execution failed') }
+  const settled = settle(run, id, e, result)
+  if (run.history) {
+    touch(run)
+    const now = await $.clock.now().catch(() => undefined)
+    if (runFor(id) === run) touch(run, now)
+  }
+  return settled
 }
-async function guard<T extends { agentId?: string }, R extends ToolCallResult>($: EngineInterface, e: T,
-  next: (e: T) => Promise<R>, tool: string, path: string | undefined, pattern?: string): Promise<ToolCallResult> {
-  if (!e.agentId) return next(e)
-  let denied: { deny: string } | null
-  try { denied = await refusal($, e.agentId, tool, path, pattern) }
-  catch { return { deny: `claudex: could not classify agent ${e.agentId}; retry` } }
-  return denied ?? next(e)
+function failed<T extends Event>(e: T, next: (e: T) => Promise<ToolCallResult>): ToolCallResult | Promise<ToolCallResult> {
+  const id = e.agentId, run = id && runFor(id)
+  return run && id ? settle(run, id, e, deny('confinement check failed')) : next(e)
 }
-
-export function registerConfinement(on: On): void {
-  on('tool.call', { tool: 'Read' }, ($, e, next) => guard($, e, next, 'Read', e.file_path))
-    .catch(($, e, next) => e.agentId ? { deny: 'claudex: confinement check failed' } : next(e))
-  on('tool.call', { tool: 'Write' }, ($, e, next) => guard($, e, next, 'Write', e.file_path))
-    .catch(($, e, next) => e.agentId ? { deny: 'claudex: confinement check failed' } : next(e))
-  on('tool.call', { tool: 'Edit' }, ($, e, next) => guard($, e, next, 'Edit', e.file_path))
-    .catch(($, e, next) => e.agentId ? { deny: 'claudex: confinement check failed' } : next(e))
-  // Grep and Glob exist at runtime but are absent from the 2.1.302 tool type union.
-  on('tool.call', { tool: /^Grep$/ }, ($, e, next) => guard($, e, next, 'Grep', (e as { path?: string }).path))
-    .catch(($, e, next) => e.agentId ? { deny: 'claudex: confinement check failed' } : next(e))
-  on('tool.call', { tool: /^Glob$/ }, ($, e, next) => guard($, e, next, 'Glob',
-    (e as { path?: string }).path, (e as { pattern?: string }).pattern))
-    .catch(($, e, next) => e.agentId ? { deny: 'claudex: confinement check failed' } : next(e))
-  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
-    if (!e.agentId) return next(e)
-    let agent = agentFor(e.agentId)
-    if (!agent) {
-      let lookup
-      try { lookup = await lookupAgent({ agent: { list: () => $.agent.list() } } as EngineInterface, e.agentId) }
-      catch { return { deny: `claudex: could not classify agent ${e.agentId}; retry` } }
-      if (lookup.kind === 'unknown') return { deny: `claudex: could not classify agent ${e.agentId}; retry` }
-      if (lookup.kind === 'foreign') return next(e)
-      agent = lookup.agent
+function file<T extends Event, K extends keyof T>($: EngineInterface, e: T, next: (e: T) => Promise<ToolCallResult>, key: K, pattern?: string) {
+  return guard($, e, next, async ({ agent }, forward) => {
+    const { cwd, mode } = agent
+    if (mode === 'read' && (e.tool === 'Write' || e.tool === 'Edit')) return deny(`${e.tool} is not available to read-only GPT agents`)
+    const raw: unknown = e[key]
+    if (raw !== undefined && typeof raw !== 'string') return deny(`invalid ${e.tool} path`)
+    const path = typeof raw === 'string' && raw ? raw : cwd
+    if (!insideCwd(cwd, path)) return deny(`${e.tool} outside ${cwd} refused`)
+    if (e.tool === 'Glob' && pattern && (pattern.startsWith('/') || pattern.split('/').includes('..'))) {
+      return deny('Glob pattern must stay inside the agent cwd')
     }
-    if (agent.cwd === null) return { deny: `claudex: confinement metadata unavailable for ${e.agentId}` }
-    if (e.run_in_background === true) return { deny: 'claudex: background Bash is not available to GPT agents' }
-    if (agent.mode === 'read') return { deny: 'claudex: Bash is not available to read-only GPT agents' }
+    // The engine may not run a Workflow tool from the session's cwd.
+    const absolute = path.startsWith('/') ? path : `${cwd}/${path}`
+    const request = resolveRequest($.plugin.root, cwd, absolute)
+    const result = await $.process.run(request.argv, request.init)
+    if (result.exitCode === 3) return deny(`${e.tool} target resolves outside ${cwd} or into the credential root`)
+    if (result.exitCode !== 0) return deny(`could not verify ${e.tool} path`)
+    return forward(absolute === raw ? e : { ...e, [key]: absolute })
+  })
+}
+export function registerConfinement(on: On): void {
+  on('tool.call', { tool: 'Read' }, ($, e, next) => file($, e, next, 'file_path')).catch(($, e, next) => failed(e, next))
+  on('tool.call', { tool: 'Write' }, ($, e, next) => file($, e, next, 'file_path')).catch(($, e, next) => failed(e, next))
+  on('tool.call', { tool: 'Edit' }, ($, e, next) => file($, e, next, 'file_path')).catch(($, e, next) => failed(e, next))
+  on('tool.call', { tool: /^Grep$/ }, ($, e, next) => file($, e as typeof e & { path?: string }, next, 'path')).catch(($, e, next) => failed(e, next))
+  on('tool.call', { tool: /^Glob$/ }, ($, e, next) => file($, e as typeof e & { path?: string }, next, 'path',
+    (e as { pattern?: string }).pattern)).catch(($, e, next) => failed(e, next))
+  on('tool.call', { tool: 'Bash' }, ($, e, next) => guard($, e, next, async ({ agent }, forward) => {
+    if (agent.mode === 'read') return deny('Bash is not available to read-only GPT agents')
+    if (e.run_in_background === true) return deny('background Bash is not available to GPT agents')
     const { tool: _tool, tool_use_id: _id, agentId: _agentId, ...input } = e
     const decision = await $.tool.check({ tool: 'Bash', input })
     if (decision.decision === 'deny') return { deny: decision.reason ?? 'denied by permission rules' }
-    return next({ ...e, command: sandboxCommand($.plugin.root, agent.cwd, e.command) })
-  }).catch(($, e, next) => e.agentId ? { deny: 'claudex: confinement check failed' } : next(e))
+    return forward({ ...e, command: sandboxCommand($.plugin.root, agent.cwd, e.command) })
+  })).catch(($, e, next) => failed(e, next))
 }

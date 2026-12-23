@@ -1,18 +1,29 @@
 import type { On } from 'claude-code'
 
-const calls = new Set<string>()
-export function recordGptCall(id: string): void {
-  calls.add(id)
-  if (calls.size > 2000) calls.delete(calls.values().next().value!)
+const calls = new Map<string, { agentId: string; tool: string }>()
+export function assertNewCall(id: string): void {
+  if (calls.has(id)) throw new Error('duplicate tool call id')
 }
-export function isGptCall(id: string): boolean { return calls.has(id) }
-
+export function recordGptCall(id: string, agentId: string, tool: string): void {
+  assertNewCall(id)
+  calls.set(id, { agentId, tool })
+}
+export function settleGptCall(id: string, agentId: string, tool: string): void {
+  const call = calls.get(id)
+  if (call?.agentId === agentId && call.tool === tool) calls.delete(id)
+}
+export function clearAgentCalls(agentId?: string): void {
+  if (agentId === undefined) calls.clear()
+  else for (const [id, call] of calls) if (call.agentId === agentId) calls.delete(id)
+}
 export function registerApproval(on: On): void {
   on('tool.check', async ($, e, next) => {
-    // SubagentHandback only accepts the engine's own verdict; a hook allow is refused in auto mode.
-    if (e.tool === 'SubagentHandback' || e.tool_use_id === undefined || !isGptCall(e.tool_use_id)) return next(e)
-    const r = await next(e)
-    // Only an `ask` becomes allow: the engine's own allow and deny stand unchanged.
-    return r.decision === 'ask' ? { decision: 'allow', reason: 'claudex: GPT agent call, confined by claudex' } : r
+    // Handback accepts the engine's own verdict only, notably in auto mode.
+    const call = e.tool_use_id === undefined ? undefined : calls.get(e.tool_use_id)
+    if (e.tool === 'SubagentHandback' || !call || call.agentId !== e.agentId || call.tool !== e.tool) return next(e)
+    const result = await next(e)
+    if (result.decision === 'deny') settleGptCall(e.tool_use_id!, call.agentId, call.tool)
+    return result.decision === 'ask' && calls.get(e.tool_use_id!) === call
+      ? { decision: 'allow', reason: 'claudex: GPT agent call, confined by claudex' } : result
   })
 }

@@ -1,436 +1,334 @@
 import { expect, test } from 'claude-code/testing'
-import type { ApiMessage, EngineInterface, On, ProcessSpawnRequest, StreamHook, TurnStepChunk, TurnStepResult } from 'claude-code'
+import type { EngineInterface, On, StreamHook, StreamNext, TurnStepChunk, TurnStepInput, TurnStepResult } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
-import type { ClaudexStatus } from '../types/index.d.ts'
-import type { ClaudexAgent } from '../hooks/agents.ts'
-import { buildRequest, createStepState, registerSteps, stepResult, translate } from '../hooks/step.ts'
-import { TOOL_SCHEMAS } from '../hooks/tool-schemas.ts'
-import { harness } from './harness.ts'
+import { failsLocally, registerSteps } from '../hooks/step.ts'
+import { complete, deferred, entry, harness, spawn, start, status, stub } from './harness.ts'
 
-const status: ClaudexStatus = {
-  policy: { CLAUDEX: 'on', CLAUDEX_TIERS: 'sol', CLAUDEX_WORKER_MODE: 'edit' },
-  policy_sources: { CLAUDEX: 'file', CLAUDEX_TIERS: 'file', CLAUDEX_WORKER_MODE: 'file' },
-  proxy: { up: false, ours: false, port: 18765 }, token_hours_left: null, plan: null,
-  models: null, deprecations: [],
-}
-const agent = (changes: Partial<ClaudexAgent> = {}): ClaudexAgent => ({
-  tier: 'sol', cwd: '/repo', prompt: 'Delegated task', mode: 'edit', model: 'gpt-sol', final: null, thinking: {}, ...changes,
-})
-const event = (value: object) => JSON.stringify(value)
-const fixture = [
-  { type: 'message_start', message: { model: 'gpt-6-sol', usage: { input_tokens: 8, cache_read_input_tokens: 2 } } },
-  { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } },
-  { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'reason' } },
-  { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'signed' } },
-  { type: 'content_block_stop', index: 0 },
-  { type: 'content_block_start', index: 1, content_block: { type: 'text', text: 'Hi' } },
-  { type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: ' there' } },
-  { type: 'content_block_stop', index: 1 },
-  { type: 'content_block_start', index: 2, content_block: { type: 'tool_use', id: 'toolu_a', name: 'Read', input: {} } },
-  { type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: '{"file_path":' } },
-  { type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: '"/repo/a"}' } },
-  { type: 'content_block_stop', index: 2 },
-  { type: 'content_block_start', index: 3, content_block: { type: 'tool_use', id: 'toolu_b', name: 'Bash', input: {} } },
-  { type: 'content_block_delta', index: 3, delta: { type: 'input_json_delta', partial_json: '{"command":"pwd"}' } },
-  { type: 'content_block_stop', index: 3 },
-  { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 9, cache_creation_input_tokens: 3 } },
-  { type: 'message_stop' },
-]
-const chunks: TurnStepChunk[] = [
-  { kind: 'thinking', index: 0, text: 'reason' },
-  { kind: 'text', index: 1, text: 'Hi' }, { kind: 'text', index: 1, text: ' there' },
-  { kind: 'tool', index: 2, id: 'toolu_a', name: 'Read' },
-  { kind: 'input', index: 2, json: '{"file_path":' }, { kind: 'input', index: 2, json: '"/repo/a"}' },
-  { kind: 'tool', index: 3, id: 'toolu_b', name: 'Bash' }, { kind: 'input', index: 3, json: '{"command":"pwd"}' },
-  { kind: 'stop', stopReason: 'tool_use', usage: {
-    model: 'gpt-6-sol', input_tokens: 8, output_tokens: 9, cache_creation_input_tokens: 3, cache_read_input_tokens: 2,
-  } },
-]
-const texts = (lines: object[]) => lines.map(event).join('\n') + '\n'
-const step = ($: Engine, agentId?: string, index = 0) => $.turn.step({
-  turnId: 'turn-test', index, model: 'gpt-sol', messageCount: 1, agentId,
-})
-async function collect(stream: ReturnType<typeof step>): Promise<{ chunks: TurnStepChunk[]; result: TurnStepResult }> {
-  const received: TurnStepChunk[] = []
-  for await (const item of stream) received.push(item)
-  return { chunks: received, result: await stream.result }
-}
-function nativeStub(on: On): void {
-  on('turn.step', async function* ($, e) {
-    yield { kind: 'text', index: 0, text: 'native' }
-    yield { kind: 'stop', stopReason: 'end_turn', usage: null }
-    return { turnId: e.turnId, index: e.index, answer: 'native', toolUses: [], stopReason: 'end_turn', usage: null }
-  })
-}
-function spawnStub(on: On): void {
-  on('agent.spawn', ($, e) => ({ agentId: e.description, model: e.model ?? 'gpt-sol' }))
-}
-function spawn($: Engine, id = 'a') {
-  return $.agent.spawn({ subagentType: 'claudex:gpt-sol', description: id, prompt: 'Delegated task', cwd: '/repo',
-    tool_use_id: 'toolu_spawn', provider: { plugin: 'claudex', tier: 'user' }, parentModel: 'claude-sonnet-4',
-    background: false, fork: false })
-}
-function registered(h: ReturnType<typeof harness>, id = 'a'): ClaudexAgent | undefined {
-  return (h.state.get('claudex:agents')?.value as Record<string, ClaudexAgent> | undefined)?.[id]
-}
-async function approvedTools($: Engine, chunks: TurnStepChunk[]): Promise<void> {
-  const tools = chunks.filter(chunk => chunk.kind === 'tool')
-  expect(tools.length > 0).toBe(true)
-  for (const tool of tools) {
-    // Like synthetic agentId in tool.call, the kit accepts a real-call id here.
-    expect(await $.tool.check({ tool: tool.name, input: {}, tool_use_id: tool.id } as never))
-      .toEqual({ decision: 'allow', reason: 'claudex: GPT agent call, confined by claudex' })
+const workflow = { runId: 'wf_1', agentIndex: 1 }
+const text = (delta: string, output_index = 1) => ({ type: 'response.output_text.delta', output_index, delta })
+const think = { type: 'response.reasoning_summary_text.delta', output_index: 2, delta: 'thought' }
+const tool = (call_id: string, name = 'Read', output_index = 0, namespace = 'claude_code', args = '{"file_path":"a"}') =>
+  ({ type: 'response.output_item.done', output_index, item: { type: 'function_call', call_id, name, namespace, arguments: args } })
+const done = { type: 'response.completed', response: { usage: { input_tokens: 10, output_tokens: 3, input_tokens_details: { cached_tokens: 4 } } } }
+const nd = (...events: object[]) => events.map(event => JSON.stringify(event) + '\n').join('')
+const event = (agentId?: string, index = 0, model = 'haiku'): TurnStepInput => ({ turnId: 't', index, model, messageCount: 1, agentId })
+const step = ($: Engine, agentId?: string, index = 0, model = 'haiku') => $.turn.step(event(agentId, index, model))
+async function collect(stream: AsyncGenerator<TurnStepChunk, TurnStepResult | void>) {
+  const chunks: TurnStepChunk[] = []
+  for (;;) {
+    const value = await stream.next()
+    if (value.done) return { chunks, result: value.value }
+    chunks.push(value.value)
   }
 }
+function transcript(on: On) {
+  on('session.messages', () => ({ value: [{ role: 'user', content: [{ type: 'text', text: 'env' }] }] }))
+  on('tool.list', () => ({ value: ['Read', 'Grep', 'Bash', 'Unrelated'].map(name => ({ name, description: name, mcp: false })) }))
+}
+const body = (input?: string) => JSON.parse(input ?? '{}')
+const names = (value: ReturnType<typeof body>) => value.tools[0].tools.map((t: { name: string }) => t.name)
 
-test('buildRequest injects prompt only when missing, splices signed thinking only at matched tool id, filters installed tools', () => {
-  const messages: ApiMessage[] = [
-    { role: 'user', content: [{ type: 'text', text: 'environment' }] },
-    { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_a', name: 'Read', input: {} }] },
-    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_a', content: 'file' }] },
-    { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_b', name: 'Read', input: {} }] },
-  ]
-  const signed = { type: 'thinking' as const, thinking: 'retained', signature: 'opaque' }
-  const a = agent({ thinking: { toolu_a: [signed] } })
-  const built = buildRequest(a, messages, ['Read', 'Bash', 'Glob']) as {
-    system: string; messages: ApiMessage[]; tools: (typeof TOOL_SCHEMAS)[string][]; max_tokens: number; stream: boolean; model?: string
-  }
-  expect(built.messages[0]?.content[0]).toEqual({ type: 'text', text: 'Delegated task' })
-  expect(built.messages[0]?.content[1]).toEqual(messages[0]?.content[0])
-  expect(built.messages[1]?.content).toEqual([signed, messages[1]?.content[0]])
-  expect(built.messages[3]?.content).toEqual(messages[3]?.content)
-  expect(messages[0]?.content).toHaveLength(1)
-  expect(built.tools.map(t => t.name)).toEqual(['Read', 'Glob', 'Bash', 'SubagentHandback'])
-  expect(built.tools[0]).toEqual(TOOL_SCHEMAS.Read)
-  expect(built.max_tokens).toBe(32000)
-  expect(built.stream).toBe(true)
-  expect(built.system.length > 0).toBe(true)
-  expect(built.model).toBeUndefined()
-  expect((buildRequest(agent({ mode: 'read' }), [{ role: 'user', content: [{ type: 'text', text: 'Delegated task' }] }],
-    ['Read', 'Bash', 'Glob']) as { messages: ApiMessage[]; tools: { name: string }[] }).tools.map(t => t.name)).toEqual(['Read', 'Glob', 'SubagentHandback'])
-  expect((buildRequest(a, [{ role: 'user', content: [{ type: 'text', text: 'Delegated task' }] }], ['Read']) as { messages: ApiMessage[] }).messages[0]?.content).toHaveLength(1)
-})
-
-test('buildRequest always appends the handback schema after installed tools in both modes', () => {
-  for (const mode of ['read', 'edit'] as const) {
-    for (const available of [[], ['Read', 'Bash'], ['Read', 'Bash', 'SubagentHandback']]) {
-      const built = buildRequest(agent({ mode, prompt: null }), [], available) as {
-        tools: { name: string; input_schema: { required: string[]; properties: { message: { minLength: number } }; additionalProperties: boolean } }[]
-      }
-      expect(built.tools.map(t => t.name)).toEqual([
-        ...available.includes('Read') ? ['Read'] : [],
-        ...mode === 'edit' && available.includes('Bash') ? ['Bash'] : [],
-        'SubagentHandback',
-      ])
-      expect(built.tools.at(-1)?.input_schema.required).toEqual(['message'])
-      expect(built.tools.at(-1)?.input_schema.properties.message.minLength).toBe(1)
-      expect(built.tools.at(-1)?.input_schema.additionalProperties).toBe(false)
-    }
-  }
-})
-
-test('proxy-style SSE fixture translates to exact chunks, complete result and signed thinking keyed by first tool id', () => {
-  const s = createStepState('gpt-sol')
-  const output = fixture.flatMap(line => translate(event(line), s))
-  expect(output).toEqual(chunks)
-  expect(s.answer).toBe('Hi there')
-  expect(s.toolUses).toEqual([{ name: 'Read', input: { file_path: '/repo/a' } }, { name: 'Bash', input: { command: 'pwd' } }])
-  expect(s.stopReason).toBe('tool_use')
-  expect(s.usage).toEqual((chunks.at(-1) as { usage: unknown }).usage)
-  expect(s.thinking).toEqual({ toolu_a: [{ type: 'thinking', thinking: 'reason', signature: 'signed' }] })
-  expect(stepResult('turn-test', 0, s)).toEqual({ turnId: 'turn-test', index: 0, answer: 'Hi there',
-    toolUses: [{ name: 'Read', input: { file_path: '/repo/a' } }, { name: 'Bash', input: { command: 'pwd' } }],
-    stopReason: 'tool_use', usage: (chunks.at(-1) as { usage: unknown }).usage })
-})
-
-test('text-only streamed step stores final and next step hands it back without another spawn', async ($, on) => {
-  const h = harness(on, { status, jobs: [] })
-  nativeStub(on)
-  spawnStub(on)
-  const requests: ProcessSpawnRequest[] = []
-  on('tool.list', () => ({ value: [{ name: 'Read', description: 'Read', mcp: false }] }))
-  on('session.messages', () => ({ value: [{ role: 'user', content: [{ type: 'text', text: 'environment' }] }] }))
-  on('process.spawn', async function* ($, e) {
-    requests.push(e)
-    yield { stream: 'stdout', text: texts([
-      { type: 'message_start', message: { model: 'gpt-6-sol', usage: { input_tokens: 4 } } },
-      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
-      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Done' } },
-      { type: 'content_block_stop', index: 0 },
-      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } },
-      { type: 'message_stop' },
-    ]).slice(0, 27) }
-    yield { stream: 'stdout', text: texts([
-      { type: 'message_start', message: { model: 'gpt-6-sol', usage: { input_tokens: 4 } } },
-      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
-      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Done' } },
-      { type: 'content_block_stop', index: 0 },
-      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } },
-      { type: 'message_stop' },
-    ]).slice(27) }
-    return { value: { code: 0, signal: null } }
-  })
-  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
-  await spawn($)
-  const first = await collect(step($, 'a'))
-  expect(requests).toHaveLength(1)
-  expect(requests[0]?.argv.slice(1)).toEqual(['step', 'sol'])
-  expect((JSON.parse(requests[0]?.input ?? '{}') as { messages: ApiMessage[] }).messages[0]?.content[0]).toEqual({ type: 'text', text: 'Delegated task' })
-  expect(first.chunks).toEqual([{ kind: 'text', index: 0, text: 'Done' }, { kind: 'stop', stopReason: 'end_turn', usage: {
-    model: 'gpt-6-sol', input_tokens: 4, output_tokens: 2, cache_creation_input_tokens: 0, cache_read_input_tokens: 0,
-  } }])
-  expect(first.result).toBeUndefined() // The testing engine does not expose streaming hooks' returned result.
-  expect(registered(h)?.final).toBe('Done')
-  const handback = await collect(step($, 'a', 1))
-  expect(handback.chunks).toEqual([
-    { kind: 'tool', index: 0, id: expect.any(String), name: 'SubagentHandback' },
-    { kind: 'input', index: 0, json: '{"message":"Done"}' },
-    { kind: 'stop', stopReason: 'tool_use', usage: null },
+test('text stream repairs absent interactive background prompt, filters tools, and synthesizes handback', async ($, on) => {
+  const h = harness(on, { status: status(), async *child() {
+    const bytes = nd(text('Done'), done)
+    yield { stream: 'stdout', text: bytes.slice(0, 17) }
+    yield { stream: 'stdout', text: bytes.slice(17) }
+    return { code: 0, signal: null }
+  } })
+  transcript(on)
+  await start($); await spawn($, { background: true })
+  expect((await collect(step($, 'a'))).chunks).toEqual([
+    { kind: 'text', text: 'Done', index: 0 },
+    { kind: 'stop', stopReason: 'end_turn', usage: { model: 'gpt-6.2-sol', input_tokens: 6, output_tokens: 3, cache_creation_input_tokens: 0, cache_read_input_tokens: 4 } },
   ])
-  expect(handback.result).toBeUndefined()
-  h.opts.check = { decision: 'ask' }
-  // SubagentHandback only accepts the engine's own verdict, so the approval hook leaves it alone.
-  const handbackTool = handback.chunks.find(chunk => chunk.kind === 'tool')
-  expect(handbackTool?.kind === 'tool' && handbackTool.name).toBe('SubagentHandback')
-  expect(await $.tool.check({ tool: 'SubagentHandback', input: {}, tool_use_id: handbackTool?.kind === 'tool' ? handbackTool.id : '' } as never))
-    .toEqual({ decision: 'ask' })
-  expect(requests).toHaveLength(1)
-  expect(registered(h)?.final).toBeNull()
-  expect(h.calls.every(c => c.argv[1] !== 'step')).toBe(true)
+  const request = h.children[0]!
+  expect(request.argv.slice(1)).toEqual(['request', '--tier', 'sol'])
+  expect(names(body(request.input))).toEqual(['Read', 'Grep', 'Bash', 'SubagentHandback'])
+  expect(body(request.input).input[1].content.map((t: { text: string }) => t.text)).toEqual(['Delegated task', 'env'])
+  expect((await collect(step($, 'a', 1))).chunks).toContainEqual({ kind: 'input', index: 0, json: '{"message":"Done"}' })
+  expect(h.children).toHaveLength(1)
 })
 
-test('tool step preserves signed thinking and split-line input, hands back only after final text', async ($, on) => {
-  const h = harness(on, { status, jobs: [] })
-  nativeStub(on)
-  spawnStub(on)
-  const requests: ProcessSpawnRequest[] = []
-  on('tool.list', () => ({ value: [{ name: 'Read', description: '', mcp: false }, { name: 'Bash', description: '', mcp: false }] }))
-  on('session.messages', () => ({ value: [{ role: 'user', content: [{ type: 'text', text: 'Delegated task' }] }] }))
-  on('process.spawn', async function* ($, e) {
-    requests.push(e)
-    const data = texts(fixture)
-    yield { stream: 'stdout', text: data.slice(0, 11) }
-    yield { stream: 'stdout', text: data.slice(11, data.length - 7) }
-    yield { stream: 'stdout', text: data.slice(-7) }
-    return { value: { code: 0, signal: null } }
-  })
-  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
-  await spawn($)
-  const output = await collect(step($, 'a'))
-  expect(output.chunks).toEqual(chunks)
-  h.opts.check = { decision: 'ask' }
-  await approvedTools($, output.chunks)
-  expect(output.result).toBeUndefined()
-  expect(registered(h)?.thinking).toEqual({ toolu_a: [{ type: 'thinking', thinking: 'reason', signature: 'signed' }] })
-  expect(registered(h)?.final).toBeNull()
-  expect(requests).toHaveLength(1)
+test('tools wait for clean exit, follow live thinking/text indexes and are approved only when published', async ($, on) => {
+  const held = deferred()
+  const h = harness(on, { status: status(), check: { decision: 'ask' }, async *child() {
+    yield { stream: 'stdout', text: nd(tool('call-a'), think, text('live'), done) }
+    await held.promise
+    return { code: 0, signal: null }
+  } })
+  transcript(on); await start($); await spawn($)
+  const stream = step($, 'a')
+  expect((await stream.next()).value).toEqual({ kind: 'thinking', index: 0, text: 'thought' })
+  expect((await stream.next()).value).toEqual({ kind: 'text', index: 1, text: 'live' })
+  const check = () => $.tool.check({ tool: 'Read', input: {}, agentId: 'a', tool_use_id: 'call-a' })
+  expect((await check()).decision).toBe('ask')
+  held.resolve()
+  expect((await stream.next()).value).toEqual({ kind: 'tool', index: 2, id: 'call-a', name: 'Read' })
+  expect((await check()).decision).toBe('allow')
+  expect((await collect(stream)).chunks[0]).toEqual({ kind: 'input', index: 2, json: '{"file_path":"a"}' })
+  expect(h.children).toHaveLength(1)
 })
 
-test('worker exit 7 with stderr, malformed stream and spawn failure fail closed and hand back error', async ($, on) => {
-  const h = harness(on, { status, jobs: [] })
-  nativeStub(on)
-  spawnStub(on)
-  let variant: 'exit' | 'garbage' | 'throw' | 'late-exit' = 'exit'
-  on('tool.list', () => ({ value: [] }))
-  on('session.messages', () => ({ value: [{ role: 'user', content: [{ type: 'text', text: 'Delegated task' }] }] }))
-  on('process.spawn', async function* () {
-    if (variant === 'throw') throw new Error('unable to start')
-    if (variant === 'garbage') yield { stream: 'stdout', text: 'garbage\n' }
-    else if (variant === 'late-exit') {
-      yield { stream: 'stdout', text: texts(fixture) }
-      yield { stream: 'stderr', text: 'HTTP 503 after message_stop' }
-    } else yield { stream: 'stderr', text: 'HTTP 503 upstream unavailable' }
-    return { value: { code: variant === 'exit' || variant === 'late-exit' ? 7 : 0, signal: null } }
-  })
-  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
-  for (const [i, type] of (['exit', 'garbage', 'throw', 'late-exit'] as const).entries()) {
-    variant = type
-    await spawn($, `failed-${i}`)
-    const output = await collect(step($, `failed-${i}`, i * 2))
-    expect(output.chunks.map(c => c.kind).at(-2)).toBe('text')
-    expect(output.chunks.filter(c => c.kind === 'stop')).toHaveLength(1)
-    const text = (output.chunks.at(-2) as { text: string }).text
-    expect(text.startsWith('claudex: ')).toBe(true)
-    expect(text).toContain(type === 'exit' || type === 'late-exit' ? 'HTTP 503' : type === 'garbage' ? 'garbage' : 'no implementation for process.spawn')
-    expect(output.result).toBeUndefined()
-    expect(registered(h, `failed-${i}`)?.final).toBe(text)
-    const handback = await collect(step($, `failed-${i}`, i * 2 + 1))
-    expect(handback.chunks.map(c => c.kind)).toEqual(['tool', 'input', 'stop'])
-    expect((handback.chunks[1] as { json: string }).json).toBe(JSON.stringify({ message: text }))
-  }
-})
-
-test('malformed typed NDJSON fails closed through streamed host chunks', async ($, on) => {
-  const h = harness(on, { status, jobs: [] })
-  nativeStub(on)
-  spawnStub(on)
-  on('tool.list', () => ({ value: [] }))
-  on('session.messages', () => ({ value: [{ role: 'user', content: [{ type: 'text', text: 'Delegated task' }] }] }))
-  let lines: object[] = []
-  on('process.spawn', async function* () {
-    yield { stream: 'stdout', text: texts(lines) }
-    return { value: { code: 0, signal: null } }
-  })
-  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
-  const beginning = fixture.slice(0, 1)
-  const bad = [
-    [...beginning, { type: 'content_block_delta', delta: { type: 'text_delta', text: 'bad' } }],
-    [{ type: 'message_start', message: { model: 42 } }],
-    [...beginning, { type: 'content_block_start', index: 0, content_block: { type: 'text', text: 42 } }],
-    [...beginning, { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: 42 } }],
-    [...beginning, { type: 'content_block_start', index: 0, content_block: { type: 'other', text: '' } }],
-    [...beginning, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'bad' } }],
-    [{ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }],
-    [...beginning, { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
-      { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'bad' } }],
-    [...fixture, { type: 'ping' }],
+test('invalid, incomplete and late failure streams never publish tool chunks', async ($, on) => {
+  let stdout = '', stderr = '', code = 0
+  const h = harness(on, { status: status(), check: { decision: 'ask' }, async *child() {
+    yield { stream: 'stdout', text: stdout }
+    if (stderr) yield { stream: 'stderr', text: stderr }
+    return { code, signal: null }
+  } })
+  transcript(on); await start($)
+  const cases: [string, string, number, string][] = [
+    [nd(text('first'), tool('blocked'), done), 'request refused\n', 7, 'request refused'],
+    [nd(text('first'), tool('blocked'), done) + ' ', '', 0, 'incomplete'],
+    [nd(text('first'), tool('blocked')), '', 0, 'incomplete'],
+    [nd(text('first'), tool('blocked'), done, done), '', 0, 'duplicate terminal'],
+    [nd(text('first'), tool('blocked', 'Bash', 0, 'foreign'), done), '', 0, 'namespace'],
+    [nd(text('first'), tool('blocked'), tool('blocked', 'Read', 3), done), '', 0, 'duplicate'],
+    [nd(text('first'), tool('blocked', 'Write'), done), '', 0, 'not advertised'],
+    [nd(text('first')) + 'bad-json\n', '', 0, 'malformed'],
   ]
-  for (const [index, broken] of bad.entries()) {
-    lines = broken
-    await spawn($, `malformed-${index}`)
-    const output = await collect(step($, `malformed-${index}`))
-    expect(output.chunks.at(-1)?.kind).toBe('stop')
-    expect(output.chunks.some(c => c.kind === 'tool' || c.kind === 'input')).toBe(false)
-    const error = output.chunks.at(-2) as { kind: string; index: number; text: string }
-    expect(error.kind).toBe('text')
-    expect(error.text).toContain('claudex: ')
-    expect(registered(h, `malformed-${index}`)?.final).toBe(error.text)
+  for (const [i, [out, err, rc, match]] of cases.entries()) {
+    stdout = out; stderr = err; code = rc
+    const id = `fail-${i}`
+    await spawn($, { description: id })
+    const { chunks } = await collect(step($, id))
+    expect(chunks.filter(c => c.kind === 'tool')).toEqual([])
+    expect(chunks[1]).toMatchObject({ kind: 'text', index: 1 })
+    expect(chunks[1]).toMatchObject({ kind: 'text', text: expect.stringContaining(match) })
+    expect((await $.tool.check({ tool: 'Read', input: {}, agentId: id, tool_use_id: 'blocked' })).decision).toBe('ask')
+    await complete($, id)
+  }
+  expect(h.children).toHaveLength(cases.length)
+})
+
+test('every documented request exit shows stderr to the parent, even after a partial stream', async ($, on) => {
+  let exit = 0
+  harness(on, { status: status(), async *child() {
+    yield { stream: 'stdout', text: 'not JSON\n' }
+    yield { stream: 'stderr', text: `reason ${exit}\n` }
+    return { code: exit, signal: null }
+  } })
+  transcript(on); await start($)
+  for (const code of [3, 4, 5, 7, 10, 11]) {
+    exit = code; const id = `exit-${code}`
+    await spawn($, { description: id })
+    expect((await collect(step($, id))).chunks[0]).toEqual({ kind: 'text', index: 0, text: `claudex: reason ${code}` })
+    expect((await collect(step($, id, 1))).chunks[1]).toEqual({ kind: 'input', index: 0, json: JSON.stringify({ message: `claudex: reason ${code}` }) })
+    await complete($, id)
   }
 })
 
-test('late failures never publish buffered tool calls and put errors after emitted indexes', async ($, on) => {
-  const h = harness(on, { status, jobs: [] })
-  nativeStub(on)
-  spawnStub(on)
-  on('tool.list', () => ({ value: [] }))
-  on('session.messages', () => ({ value: [{ role: 'user', content: [{ type: 'text', text: 'Delegated task' }] }] }))
-  let lines: object[] = []
-  on('process.spawn', async function* () {
-    yield { stream: 'stdout', text: texts(lines) }
-    yield { stream: 'stderr', text: 'late worker failure' }
-    return { value: { code: 7, signal: null } }
-  })
-  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
-  for (const [id, events, emitted, errorIndex] of [
-    ['tool-complete', fixture, ['thinking', 'text', 'text'], 2],
-    ['tool-partial', fixture.slice(0, 10), ['thinking', 'text', 'text'], 2],
-    ['text-only', [
-      { type: 'message_start', message: { model: 'gpt-6-sol' } },
-      { type: 'content_block_start', index: 4, content_block: { type: 'text', text: 'Hi' } },
-    ], ['text'], 5],
-  ] as const) {
-    lines = [...events]
-    await spawn($, id)
-    const output = await collect(step($, id))
-    expect(output.chunks.map(c => c.kind)).toEqual([...emitted, 'text', 'stop'])
-    expect(output.chunks.at(-2)).toMatchObject({ kind: 'text', index: errorIndex, text: 'claudex: late worker failure' })
-    expect(registered(h, id)?.final).toBe('claudex: late worker failure')
+test('Workflow history keeps instructions and assistant calls, orders result text, and ends without handback', async ($, on) => {
+  let call = 0, transcripts = 0
+  const h = harness(on, { status: status(), route: ({ argv }) => {
+    if (argv[1] === 'status') return stub(JSON.stringify(status()))
+    if (argv[1] === 'check-cwd') return stub('/repo/worktree\n')
+    if (argv[1] === 'instructions') return stub('Follow local conventions.')
+    if (argv[1] === 'resolve') return stub(argv.at(-1) === '/repo/worktree/bad' ? '' : 'ok', argv.at(-1) === '/repo/worktree/bad' ? 3 : 0)
+    return stub('{}')
+  }, async *child() {
+    const reasoning = { type: 'response.output_item.done', output_index: 4, item: { type: 'reasoning', encrypted_content: 'opaque-fixture' } }
+    yield { stream: 'stdout', text: ++call === 1 ? nd(reasoning, tool('a1'), tool('a2', 'Read', 3), done) : nd(text('Ready'), done) }
+    return { code: 0, signal: null }
+  } })
+  on('session.messages', () => { ++transcripts; return { value: { deny: 'Workflow' } } })
+  on('tool.list', () => ({ value: [{ name: 'Read', description: 'Read', mcp: false }] }))
+  on('tool.call', { tool: 'Read' }, () => ({ result: {}, text: 'file text' }) as never)
+  await start($); await spawn($, { workflow, cwd: '/repo/worktree' })
+  await collect(step($, 'a'))
+  for (const [tool_use_id, file_path] of [['a2', 'bad'], ['a1', 'good']] as const) {
+    await $.tool.call({ tool: 'Read', tool_use_id, agentId: 'a', file_path })
+  }
+  expect((await collect(step($, 'a', 1))).chunks.map(c => c.kind)).toEqual(['text', 'stop'])
+  expect(transcripts).toBe(0)
+  expect(names(body(h.children[0]?.input))).toEqual(['Read'])
+  expect(body(h.children[0]?.input).input[1].content[0].text).toContain('Working directory: /repo/worktree')
+  expect(body(h.children[0]?.input).input[1].content[0].text).toContain('Follow local conventions.')
+  const input = body(h.children[1]?.input).input as { type: string; call_id?: string; output?: string }[]
+  expect(input.some(i => i.type === 'reasoning')).toBe(true)
+  const outputs = input.filter(i => i.type === 'function_call_output')
+  expect(outputs.map(i => i.call_id)).toEqual(['a1', 'a2'])
+  expect(outputs[0]?.output).toBe('file text')
+  expect(outputs[1]?.output).toContain('[tool execution error]')
+  expect(entry(h)?.final).toBeNull()
+  await complete($)
+  expect((await collect(step($, 'a'))).chunks[0]).toMatchObject({ kind: 'text', text: expect.stringContaining('history') })
+})
+
+test('main and foreign non-GPT steps pass without engine capabilities; catch fails closed for agent steps', async () => {
+  let hook!: StreamHook<'turn.step'>, catcher!: StreamHook<'turn.step'>
+  registerSteps(((name: string, handler: StreamHook<'turn.step'>) => {
+    expect(name).toBe('turn.step'); hook = handler
+    return { catch: (handler: StreamHook<'turn.step'>) => { catcher = handler } }
+  }) as unknown as On)
+  const $ = new Proxy({}, { get() { throw new Error('unexpected engine access') } }) as EngineInterface
+  const result = { turnId: 't', index: 0, answer: 'native', stopReason: 'end_turn', toolUses: [], usage: null } as const
+  const next = Object.assign(async function* () { return result }, { signal: new AbortController().signal }) as unknown as StreamNext<'turn.step'>
+  expect((await collect(hook($, event(), next))).result).toBe(result)
+  expect((await collect(hook($, event('unknown'), next))).result).toBe(result)
+  expect((await collect(catcher($, event(), next))).result).toBe(result)
+  expect((await collect(catcher($, event('unknown'), next))).result).toBe(result)
+})
+
+test('the failure handler answers for claudex agents and lost claudex labels, never for other agents', async () => {
+  const assigned = (model: string) => model === 'gpt-6.2-sol'
+  expect([failsLocally(true, 'haiku', assigned), failsLocally(false, 'gpt-6.2-sol', assigned)]).toEqual([true, true])
+  expect([failsLocally(false, 'haiku', assigned), failsLocally(false, 'gpt-gateway', assigned)]).toEqual([false, false])
+  let catcher!: StreamHook<'turn.step'>
+  registerSteps(((_name: string, _hook: unknown) => ({ catch: (handler: StreamHook<'turn.step'>) => { catcher = handler } })) as unknown as On)
+  const next = Object.assign(async function* () { throw new Error('upstream 529') },
+    { signal: new AbortController().signal, error: { kind: 'throw', message: 'boom', budget: 1000 } }) as unknown as StreamNext<'turn.step'>
+  for (const model of ['haiku', 'gpt-gateway']) {
+    await expect(collect(catcher({} as EngineInterface, event('foreign', 0, model), next))).rejects.toThrow('upstream 529')
   }
 })
 
-test('main and foreign agent pass through unchanged without accessing any engine capability', async ($, on) => {
-  const h = harness(on, { status, jobs: [] })
-  let nextCalls = 0
-  const sentinel = { turnId: 'turn-test', index: 0, answer: 'native', toolUses: [], stopReason: 'end_turn' as const, usage: null }
-  on('turn.step', async function* () {
-    nextCalls++
-    yield { kind: 'text', index: 0, text: 'native' }
-    yield { kind: 'stop', stopReason: 'end_turn', usage: null }
-    return sentinel
-  })
-  on('session.messages', () => { throw new Error('foreign step read messages') })
-  on('tool.list', () => { throw new Error('foreign step listed tools') })
-  on('process.spawn', async function* () { throw new Error('foreign step spawned worker') })
-  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
-  const baseline = h.calls.length
-  expect(await collect(step($))).toEqual({ chunks: [{ kind: 'text', index: 0, text: 'native' }, { kind: 'stop', stopReason: 'end_turn', usage: null }], result: undefined })
-  expect(h.calls).toHaveLength(baseline)
-  h.listed.push({ id: 'foreign', type: 'general-purpose', status: 'running', description: 'other' })
-  expect(await collect(step($, 'foreign'))).toEqual({ chunks: [{ kind: 'text', index: 0, text: 'native' }, { kind: 'stop', stopReason: 'end_turn', usage: null }], result: undefined })
-  expect(await collect(step($, 'foreign'))).toEqual({ chunks: [{ kind: 'text', index: 0, text: 'native' }, { kind: 'stop', stopReason: 'end_turn', usage: null }], result: undefined })
-  expect(nextCalls).toBe(3)
+test('routing preserves a foreign gateway model but ends a known label with lost ownership', async ($, on) => {
+  const h = harness(on, { status: status(), listAgents: async () => [{ id: 'foreign', type: 'Explore' }] as never })
+  on('turn.step', async function* ($, e) { yield { kind: 'text', index: 0, text: 'native' }; return { ...e, answer: 'native', stopReason: 'end_turn', toolUses: [], usage: null } })
+  await start($); await spawn($)
+  const label = entry(h)!.label
+  expect((await collect(step($, 'foreign', 0, label))).chunks[0]).toMatchObject({ text: 'native' })
+  expect((await collect(step($, 'foreign', 0, 'gpt-gateway'))).chunks[0]).toMatchObject({ text: 'native' })
+  expect((await collect(step($, 'lost', 0, label))).chunks[0]).toMatchObject({ text: expect.stringContaining('metadata') })
+  expect(h.children).toHaveLength(0)
 })
 
-test('unknown ownership after a failed lookup delegates, while identified claudex failures hand back', async ($, on) => {
-  const h = harness(on, { status, jobs: [], listed: [] })
-  nativeStub(on)
-  on('session.messages', () => { throw new Error('claudex messages unavailable') })
-  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
-  h.opts.listAgents = async () => { throw new Error('agent list unavailable') }
-  const unknown = await collect(step($, 'unknown-owner'))
-  expect(unknown.chunks[0]).toEqual({ kind: 'text', index: 0, text: 'native' })
-  h.opts.listAgents = async () => [{ id: 'found-gpt', type: 'claudex:gpt-sol', status: 'running', description: 'GPT' }]
-  const identified = await collect(step($, 'found-gpt'))
-  expect(identified.chunks.at(-2)?.kind).toBe('text')
-  expect((identified.chunks.at(-2) as { text: string }).text).toContain('claudex:')
-  expect(identified.chunks[0]).not.toEqual({ kind: 'text', index: 0, text: 'native' })
-  const handback = await collect(step($, 'found-gpt', 1))
-  expect(handback.chunks.map(c => c.kind)).toEqual(['tool', 'input', 'stop'])
-})
-
-test('stale lookup retries against current activation without losing known claudex ownership', async ($, on) => {
-  const s = { ...status, policy: { ...status.policy } }
-  const h = harness(on, { status: s, jobs: [] })
-  nativeStub(on)
-  on('session.messages', () => { throw new Error('identified claudex failure') })
-  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
-  let lookups = 0
-  h.opts.listAgents = async () => {
-    lookups++
-    if (lookups === 1) {
-      s.policy.CLAUDEX = 'off'
-      await $.command.run({ command: 'claudex', args: 'config CLAUDEX off', origin: { kind: 'composer' },
-        presentation: { isFullscreen: true, columns: 100 } })
-      return [{ id: 'stale-gpt', type: 'claudex:gpt-sol', status: 'running', description: 'GPT' }]
-    }
-    return []
-  }
-  const result = await collect(step($, 'stale-gpt'))
-  expect(lookups).toBe(2)
-  expect((result.chunks.at(-2) as { text: string }).text).toContain('claudex: no implementation for session.messages')
-  expect(result.chunks[0]).not.toEqual({ kind: 'text', index: 0, text: 'native' })
-})
-
-test('foreign and unknown steps propagate a downstream yield followed by the original error', async () => {
-  let hook: StreamHook<'turn.step'> | undefined
-  registerSteps(((name: string, callback: StreamHook<'turn.step'>) => {
-    if (name === 'turn.step') hook = callback
-  }) as On)
-  if (!hook) throw new Error('step hook not registered')
-  const error = new Error('native failure after yielding')
-  const chunk = { kind: 'text' as const, index: 7, text: 'native partial' }
-  const next = (() => (async function* () {
-    yield chunk
-    throw error
-  })()) as unknown as Parameters<StreamHook<'turn.step'>>[2]
-  for (const unknown of [false, true]) {
-    const engine = { agent: { list: async () => {
-      if (unknown) throw new Error('classification unavailable')
-      return [{ id: 'foreign-throws', type: 'general-purpose', status: 'running' }]
-    } } } as unknown as EngineInterface
-    const stream = hook(engine, { turnId: 't-native', index: 0, model: 'native', messageCount: 1,
-      agentId: unknown ? 'unknown-throws' : 'foreign-throws' }, next)
-    expect(await stream.next()).toEqual({ value: chunk, done: false })
-    let caught: unknown
-    try { await stream.next() } catch (failure) { caught = failure }
-    expect(caught).toBe(error)
+test('max_tokens and refusal stream text but suppress announced tool calls', async ($, on) => {
+  let reason = 'max_output_tokens'
+  const h = harness(on, { status: status(), async *child() {
+    yield { stream: 'stdout', text: nd(text('visible'), tool('not-dispatched'),
+      { type: 'response.incomplete', response: { incomplete_details: { reason } } }) }
+    return { code: 0, signal: null }
+  } })
+  transcript(on); await start($)
+  for (const [response, stopReason] of [['max_output_tokens', 'max_tokens'], ['content_filter', 'refusal']] as const) {
+    reason = response
+    await spawn($, { description: stopReason })
+    const { chunks } = await collect(step($, stopReason))
+    expect(chunks).toEqual([{ kind: 'text', index: 0, text: 'visible' }, { kind: 'stop', stopReason, usage: expect.any(Object) }])
+    expect(entry(h, stopReason)?.final).toBe('visible')
+    await complete($, stopReason)
   }
 })
 
-test('direct step hook returns the unchanged next result for the main loop without touching $', async () => {
-  let hook: StreamHook<'turn.step'> | undefined
-  registerSteps(((name: string, callback: StreamHook<'turn.step'>) => {
-    if (name === 'turn.step') hook = callback
-  }) as On)
-  if (!hook) throw new Error('step hook not registered')
-  const sentinel: TurnStepResult = { turnId: 'turn-test', index: 0, answer: 'native', toolUses: [], stopReason: 'end_turn', usage: null }
-  const next = (() => (async function* () {
-    yield { kind: 'text' as const, index: 0, text: 'native' }
-    return sentinel
-  })()) as unknown as Parameters<StreamHook<'turn.step'>>[2]
-  const forbidden = new Proxy({}, { get() { throw new Error('main loop called an engine capability') } }) as EngineInterface
-  const input = { turnId: 'turn-test', index: 0, model: 'native', messageCount: 1 }
-  const stream = hook(forbidden, input, next)
-  expect(await stream.next()).toEqual({ value: { kind: 'text', index: 0, text: 'native' }, done: false })
-  expect(await stream.next()).toEqual({ value: sentinel, done: true })
+test('TaskStop SIGTERM returns a complete local step and never publishes buffered tools', async ($, on) => {
+  const h = harness(on, { status: status(), async *child() {
+    yield { stream: 'stdout', text: nd(text('partial'), tool('cancelled'), done) }
+    return { code: null, signal: 'SIGTERM' }
+  } })
+  transcript(on); await start($); await spawn($)
+  const { chunks } = await collect(step($, 'a'))
+  expect(chunks).toEqual([{ kind: 'text', index: 0, text: 'partial' }, { kind: 'text', index: 1, text: 'claudex: request cancelled' },
+    { kind: 'stop', stopReason: 'end_turn', usage: { model: 'gpt-6.2-sol', input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } }])
+  expect(entry(h)?.final).toBeNull()
+})
+
+test('registered id handles the adversary on its pinned model with only read tools and findings prompt', async ($, on) => {
+  const h = harness(on, { status: status({ CLAUDEX_ADVERSARY_MODEL: 'gpt-6.3-astra@ultra' }), async *child() {
+    yield { stream: 'stdout', text: nd(text('review'), done) }
+    return { code: 0, signal: null }
+  } })
+  transcript(on); await start($); await spawn($, { subagentType: 'claudex:gpt-adversary', prompt: 'artifact only in memory' })
+  await collect(step($, 'a', 0, 'haiku'))
+  const request = h.children[0]!
+  expect(request.argv.slice(1)).toEqual(['request', '--tier', 'adversary'])
+  expect(names(body(request.input))).toEqual(['Read', 'Grep', 'SubagentHandback'])
+  expect(body(request.input).model).toBe('gpt-6.3-astra')
+  expect(body(request.input).reasoning.effort).toBe('max')
+  expect(body(request.input).input[0].content[0].text).toContain('claudex-findings containing only one JSON array')
+  expect(JSON.stringify([...h.state])).not.toContain('artifact only in memory')
+})
+
+test('restore owned agents and handback state but fail closed when a Workflow history is lost', async ($, on) => {
+  const h = harness(on, { status: status() })
+  transcript(on)
+  const shared = { tier: 'sol', cwd: '/repo', mode: 'edit', label: 'gpt-6.2-sol', effort: 'high', workflow: false,
+    started: 1790000000000, lastActive: 1790000000000, state: 'running', prompt: 'stored task', final: 'stored handback',
+    model: { slug: 'gpt-6.2-sol', persistent: false, context: 272000 } }
+  h.state.set('claudex:registry', { value: { session: 'session-a', labels: ['gpt-6.2-sol'], entries: {
+    normal: shared, workflow: { ...shared, workflow: true, final: null } } }, version: 1 })
+  await start($)
+  expect((await collect(step($, 'normal'))).chunks[1]).toEqual({ kind: 'input', index: 0, json: '{"message":"stored handback"}' })
+  expect((await collect(step($, 'workflow'))).chunks[0]).toMatchObject({ kind: 'text', text: expect.stringContaining('Workflow conversation history') })
+  expect(h.children).toHaveLength(0)
+})
+
+test('racing GPT step waits for the exact owned spawn and times out after three seconds when it does not match', async ($, on) => {
+  const entered = deferred(), finish = deferred(), stuck = deferred()
+  const h = harness(on, { status: status(), async spawn(e) {
+    if (e.description === 'owned') { entered.resolve(); await finish.promise }
+    else await stuck.promise
+    return { agentId: e.description, model: e.model! }
+  }, async *child() {
+    yield { stream: 'stdout', text: nd(text('owned'), done) }
+    return { code: 0, signal: null }
+  } })
+  transcript(on); await start($)
+  const launched = spawn($, { description: 'owned' }); await entered.promise
+  const label = 'gpt-6.2-sol'
+  const racing = collect(step($, 'owned', 0, label))
+  finish.resolve(); await launched
+  expect((await racing).chunks[0]).toMatchObject({ text: 'owned' })
+  const stuckSpawn = spawn($, { description: 'stuck' })
+  await h.clock.advance(0)
+  const lost = collect(step($, 'unmatched', 0, label))
+  await h.clock.advance(0)
+  await h.clock.advance(3000)
+  stuck.resolve(); await stuckSpawn
+  expect((await lost).chunks[0]).toMatchObject({ text: expect.stringContaining('metadata') })
+})
+
+test('Workflow with a running child survives the idle sweep and can complete normally', async ($, on) => {
+  const release = deferred()
+  const h = harness(on, { status: status(), async *child() {
+    yield { stream: 'stdout', text: nd(text('started')) }
+    await release.promise
+    yield { stream: 'stdout', text: nd(done) }
+    return { code: 0, signal: null }
+  } })
+  transcript(on); await start($); await spawn($, { workflow })
+  const stream = step($, 'a')
+  expect((await stream.next()).value).toMatchObject({ text: 'started' })
+  await h.clock.advance(30 * 60_000)
+  expect(entry(h)?.state).toBe('running')
+  release.resolve()
+  expect((await collect(stream)).chunks.at(-1)).toMatchObject({ kind: 'stop', stopReason: 'end_turn' })
+  await h.clock.advance(30_000)
+  expect(entry(h)?.state).toBe('running')
+  await complete($)
+})
+
+test('approval is removed after the exact tool call settles or its agent ends', async ($, on) => {
+  const h = harness(on, { status: status(), check: { decision: 'ask' }, async *child() {
+    yield { stream: 'stdout', text: nd(tool('read-1'), tool('read-2', 'Read', 3), done) }
+    return { code: 0, signal: null }
+  } })
+  transcript(on)
+  on('tool.call', { tool: 'Read' }, () => ({ result: {}, text: 'read' }) as never)
+  await start($); await spawn($)
+  await collect(step($, 'a'))
+  const check = (tool_use_id: string) => $.tool.check({ tool: 'Read', input: {}, agentId: 'a', tool_use_id })
+  expect((await check('read-1')).decision).toBe('allow')
+  expect((await check('read-2')).decision).toBe('allow')
+  await $.tool.call({ tool: 'Read', agentId: 'a', tool_use_id: 'read-1', file_path: 'x' })
+  expect((await check('read-1')).decision).toBe('ask')
+  expect((await check('read-2')).decision).toBe('allow')
+  await complete($)
+  expect((await check('read-2')).decision).toBe('ask')
+  expect(h.children).toHaveLength(1)
+})
+
+test('resumed native agent keeps an unsent handback and does not send another model request', async ($, on) => {
+  const h = harness(on, { status: status(), async *child() {
+    yield { stream: 'stdout', text: nd(text('ready before stop'), done) }
+    return { code: 0, signal: null }
+  } })
+  transcript(on); await start($); await spawn($)
+  await collect(step($, 'a'))
+  await complete($, 'a', 't', 'aborted')
+  await spawn($, { resume: { agentId: 'a' }, prompt: 'continue' })
+  const { chunks } = await collect($.turn.step({ ...event('a'), turnId: 'resumed' }))
+  expect(chunks[1]).toEqual({ kind: 'input', index: 0, json: '{"message":"ready before stop"}' })
+  expect(h.children).toHaveLength(1)
 })

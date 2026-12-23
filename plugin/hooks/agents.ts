@@ -1,244 +1,293 @@
-import type { EngineInterface, On } from 'claude-code'
-import { contextCurrent, currentToken, isCurrent, live, onEnable, onPolicyChange, onSessionReady, onTick, syncSessionCurrent } from './jobs.ts'
-import { READ_PROMPT, WRITE_PROMPT } from './prompts.ts'
-import { admitRequest, modelRequest } from './worker.ts'
+import type { AgentSpawnInput, EngineInterface, On, Origin } from 'claude-code'
+import type { ClaudexAgent, Mode, Tier } from '../types/index.d.ts'
+import { adversaryModel, checkedOutput, cwdRequest, efforts, families, instructionsRequest, modelsRequest, parseCwd, parseModels, parseStatus, resolveModel, statusRequest } from './cli.ts'
+import { clearAgentCalls } from './approve.ts'
+import { startHistory } from './history.ts'
+import type { History } from './history.ts'
+import type { Item } from './openai.ts'
+import { ADVERSARY_PROMPT, READ_PROMPT, WRITE_PROMPT, workflowPrompt } from './prompts.ts'
+import { agentsChanged, contextCurrent, isCurrent, live, onPolicyChange, onSessionReady, onTick, publishRegistry, syncSessionCurrent } from './session.ts'
 
-export type Tier = 'luna' | 'terra' | 'sol' | 'astra'
-export type ThinkingBlock = { type: 'thinking'; thinking: string; signature: string }
-export type ClaudexAgent = {
-  tier: Tier; cwd: string | null; prompt: string | null; mode: 'read' | 'edit'; model: string
-  final: string | null
-  thinking: Record<string, ThinkingBlock[]>
-}
+export type { ClaudexAgent, Tier } from '../types/index.d.ts'
 export const AGENT_PREFIX = 'claudex:gpt-'
-const tiers: Tier[] = ['luna', 'terra', 'sol', 'astra']
+const tiers: Tier[] = [...families, 'adversary']
 const descriptions: Record<Tier, string> = {
   luna: 'Extraction, classification and summaries from an exact spec; not for writing code.',
   terra: 'Straightforward, well-specified code: mechanical edits, small fixes and tests from an exact spec; complex multi-file work and debugging go to sol.',
   sol: 'Complex multi-file implementation, refactors and debugging, and any code task that is not clearly straightforward.',
   astra: 'Architectural review and peer-level second opinions; not for writing code.',
+  adversary: 'Read-only adversarial review, producing structured findings with evidence.',
 }
-const efforts: Record<Tier, string> = { luna: 'low', terra: 'medium', sol: 'high', astra: 'xhigh' }
-const LIVE = new Set(['pending', 'running', 'waiting', 'idle'])
-const ACTIVE = new Set(['pending', 'running', 'waiting'])
-export const isLive = (status: string): boolean => LIVE.has(status)
-export const isActive = (status: string): boolean => ACTIVE.has(status)
-const SLUG = /^gpt-[a-z0-9][a-z0-9.-]{0,63}$/
-export function modelLabel(tier: Tier, probeStdout: string): string {
-  try {
-    const parsed: unknown = JSON.parse(probeStdout.trim().split('\n').at(-1) ?? '')
-    const model = parsed && typeof parsed === 'object' ? (parsed as { model?: unknown }).model : undefined
-    if (typeof model === 'string' && SLUG.test(model)) return model
-  } catch { /* no probed model */ }
-  const known: unknown = live.status?.models?.[tier]
-  return typeof known === 'string' && SLUG.test(known) ? known : `gpt-${tier}`
-}
-const RETAINED_MAX = 256
-const resuming = new Set<string>()
-const missing = new Set<string>()
-let admission: Promise<void> = Promise.resolve()
-let pending: Pick<ClaudexAgent, 'tier' | 'cwd' | 'prompt' | 'mode'> | null = null
-
 export function tierOf(type: string): Tier | null {
-  const name = type.startsWith(AGENT_PREFIX) ? type.slice(AGENT_PREFIX.length) : ''
-  return tiers.includes(name as Tier) ? name as Tier : null
+  const tier = type.startsWith(AGENT_PREFIX) ? type.slice(AGENT_PREFIX.length) : ''
+  return tiers.includes(tier as Tier) ? tier as Tier : null
 }
-export const agentFor = (agentId: string): ClaudexAgent | undefined => live.agents[agentId]
-export function changeAgent(agentId: string, fn: (a: ClaudexAgent) => ClaudexAgent | null): void {
-  const current = live.agents[agentId]
-  if (!current) return
-  const updated = fn(current)
-  if (updated === current) return
-  const next = { ...live.agents }
-  if (updated) next[agentId] = updated
-  else delete next[agentId]
-  live.agents = next
-  void contextCurrent().publishAgents(next)
-  contextCurrent().agentsChanged()
+export function tierEnabled(tier: Tier, policy = live.status?.policy): boolean {
+  return policy?.CLAUDEX === 'on' && (policy.CLAUDEX_TIERS ?? '').split(',').includes(tier === 'adversary' ? adversaryModel(policy).family : tier)
 }
-async function record(agentId: string, agent: ClaudexAgent): Promise<void> {
-  live.agents = { ...live.agents, [agentId]: agent }
-  missing.delete(agentId)
-  if (agent.cwd !== null) {
-    live.retained = { ...live.retained, [agentId]: { tier: agent.tier, cwd: agent.cwd, mode: agent.mode, prompt: agent.prompt } }
-    const keys = Object.keys(live.retained)
-    for (const id of keys.slice(0, Math.max(0, keys.length - RETAINED_MAX))) delete live.retained[id]
-  }
+export const toolsFor = (mode: Mode): string[] => mode === 'read' ? ['Read', 'Grep', 'Glob'] : ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash']
+export const systemPrompt = (agent: ClaudexAgent): string => agent.tier === 'adversary' ? ADVERSARY_PROMPT :
+  agent.workflow ? workflowPrompt(agent.mode === 'read') : agent.mode === 'read' ? READ_PROMPT : WRITE_PROMPT
+
+export type Run = {
+  agent: ClaudexAgent; slot: symbol | null; history?: History; retained: Record<string, Item[]>; seen: Set<string>
+  child: boolean; activity: number; reported?: boolean; turnId?: string; priorTurn?: string; prepare?: Promise<void>
+}
+const runs = new Map<string, Run>(), labels = new Set<string>(), slots = new Set<symbol>()
+const pending = new Set<Promise<void>>(), stoppingReports = new Map<string, number>()
+const ended = new Map<string, string>(), waking = new Map<string, symbol>()
+const bound: ((id: string, spawn: AgentSpawnInput, origin: Origin, agent: ClaudexAgent) => void)[] = []
+export const onAgentBound = (fn: typeof bound[number]): void => { bound.push(fn) }
+let epoch = 0
+export const runFor = (id: string): Run | undefined => runs.get(id)
+export const agentFor = (id: string): ClaudexAgent | undefined => runFor(id)?.agent
+export const runningCount = (): number => slots.size
+export const labelAssigned = (model: string): boolean => labels.has(model)
+const active = (state: string) => state === 'pending' || state === 'running' || state === 'waiting'
+
+function newRun(agent: ClaudexAgent, slot: symbol | null): Run {
+  return { agent, slot, retained: Object.create(null), seen: new Set(), child: false, activity: 0 }
+}
+function publish(): Promise<void> {
+  const entries = Object.fromEntries([...runs].map(([id, { agent, prepare }]) => [id, {
+    ...agent, model: { ...agent.model },
+    ...(prepare ? { cwdError: 'the agent working directory could not be verified' } : {}),
+    // Review artifacts and reports are not part of the published registry.
+    ...(agent.tier === 'adversary' ? { prompt: null, final: null } : {}),
+  }]))
+  agentsChanged(runningCount())
+  return publishRegistry({ session: live.session, labels: [...labels], entries })
+}
+export function setFinal(id: string, run: Run, final: string | null): void {
+  if (runFor(id) !== run || run.agent.final === final) return
+  run.agent.final = final
+  void publish()
+}
+export function touch(run: Run, now?: number): void {
+  ++run.activity
+  if (now !== undefined) run.agent.lastActive = Math.max(run.agent.lastActive, now)
+}
+function finish(id: string, run: Run, state: 'idle' | 'done' = 'done'): void {
+  if (run.slot !== null) slots.delete(run.slot)
+  run.slot = null
+  run.history = undefined
+  clearAgentCalls(id)
+  run.agent.state = state
+  void publish()
+}
+export async function waitForSpawn($: EngineInterface, id: string, signal: AbortSignal): Promise<void> {
+  if (!pending.size || signal.aborted) return
+  let stop!: () => void
+  const cutoff = new Promise<void>(resolve => { stop = resolve })
+  const timer = $.clock.after(3000, stop)
+  signal.addEventListener('abort', stop, { once: true })
   try {
-    const published = Promise.all([contextCurrent().publishAgents(live.agents), contextCurrent().publishRetained(live.retained)])
-    contextCurrent().agentsChanged()
-    await published
-  } catch { /* Ownership is already known locally even if publishing fails. */ }
+    let stopped = false
+    const timed = cutoff.then(() => { stopped = true })
+    while (!stopped && pending.size && !runFor(id)) await Promise.race([timed, ...pending])
+  } finally {
+    timer.cancel()
+    signal.removeEventListener('abort', stop)
+  }
 }
-function restore(agentId: string, prior: ClaudexAgent | undefined): void {
-  const next = { ...live.agents }
-  if (prior) next[agentId] = prior
-  else delete next[agentId]
-  live.agents = next
-  void contextCurrent().publishAgents(next)
-  contextCurrent().agentsChanged()
+async function checkedCwd($: EngineInterface, mode: Mode, path: string): Promise<string> {
+  const request = cwdRequest($.plugin.root, mode, path)
+  return parseCwd(await $.process.run(request.argv, request.init))
 }
-function mode(): 'read' | 'edit' { return live.status?.policy.CLAUDEX_WORKER_MODE === 'read' ? 'read' : 'edit' }
-function enabled(tier: Tier): boolean {
-  const policy = live.status?.policy
-  if (policy?.CLAUDEX !== 'on') return false
-  return (policy.CLAUDEX_TIERS ?? '').split(',').includes(tier)
+function suppliedCwd(e: AgentSpawnInput): string | undefined {
+  // The current API exposes cwd; accept a resolved worktree path if the engine supplied one with isolation.
+  const isolation = (e as AgentSpawnInput & { isolation?: { cwd?: string; path?: string } }).isolation
+  return isolation?.cwd ?? isolation?.path ?? e.cwd
 }
-function entry(tier: Tier, cwd: string | null, prompt: string | null, access = mode(), model = `gpt-${tier}`): ClaudexAgent {
-  return { tier, cwd, prompt, mode: access, model, final: null, thinking: {} }
-}
-function discovered(agentId: string, tier: Tier): ClaudexAgent {
-  const kept = live.retained[agentId]
-  if (kept) return entry(tier, kept.cwd, kept.prompt, kept.mode)
-  return pending?.tier === tier ? entry(tier, pending.cwd, pending.prompt, pending.mode) : entry(tier, null, null)
-}
-export type AgentLookup = { kind: 'claudex'; agent: ClaudexAgent } | { kind: 'foreign' } | { kind: 'unknown' }
-export async function lookupAgent($: EngineInterface, agentId: string): Promise<AgentLookup> {
-  const found = agentFor(agentId)
-  if (found) return { kind: 'claudex', agent: found }
-  if (missing.has(agentId)) return { kind: 'foreign' }
-  let knownTier: Tier | null = null
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const token = currentToken()
-    try {
-      const info = (await $.agent.list()).find(agent => agent.id === agentId && isLive(agent.status))
-      knownTier = (info && tierOf(info.type)) || knownTier
-      const current = agentFor(agentId)
-      if (current) return { kind: 'claudex', agent: current }
-      if (!isCurrent(token)) continue
-      if (!knownTier) { missing.add(agentId); return { kind: 'foreign' } }
-      const agent = discovered(agentId, knownTier)
-      record(agentId, agent)
-      return { kind: 'claudex', agent }
-    } catch {
-      if (!isCurrent(token)) continue
-      if (!knownTier) return { kind: 'unknown' }
-      const agent = discovered(agentId, knownTier)
-      record(agentId, agent)
-      return { kind: 'claudex', agent }
+async function reconcile(token: number): Promise<void> {
+  const ctx = contextCurrent()
+  const candidates = [...runs].filter(([, run]) => run.agent.state !== 'done')
+    .map(([id, run]) => ({ id, run, activity: run.activity }))
+  if (!candidates.length) return
+  const now = await ctx.now()
+  const normal = candidates.some(({ run }) => !run.agent.workflow)
+    ? await ctx.listAgents().then(list => new Map(list.map(agent => [agent.id, agent])), () => null) : null
+  if (!isCurrent(token)) return
+  for (const { id, run, activity } of candidates) {
+    if (runFor(id) !== run || run.activity !== activity || run.child || run.agent.state === 'done') continue
+    if (run.agent.workflow) {
+      if (now - run.agent.lastActive >= 30 * 60_000) finish(id, run)
+      continue
+    }
+    if (!normal) continue
+    const info = normal.get(id)
+    if (!info || !tierOf(info.type) || (!active(info.status) && info.status !== 'idle')) finish(id, run)
+    else if (info.status === 'idle' && run.agent.state !== 'idle') finish(id, run, 'idle')
+    else if (active(info.status)) {
+      const state = info.status === 'waiting' ? 'waiting' : 'running'
+      if (run.agent.state !== state) { run.agent.state = state; void publish() }
     }
   }
-  return { kind: 'unknown' }
 }
-export const systemPrompt = (agent: ClaudexAgent): string => agent.mode === 'read' ? READ_PROMPT : WRITE_PROMPT
-export const toolsFor = (access: 'read' | 'edit'): string[] =>
-  access === 'read' ? ['Read', 'Grep', 'Glob'] : ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash']
 
 export function registerAgents(on: On): void {
-  let registeredPolicy = ''
-  async function registerEnabled(): Promise<void> {
-    if (!live.on) return
-    const token = currentToken()
-    const signature = `${mode()}:${live.status?.policy.CLAUDEX_TIERS ?? ''}`
-    if (signature === registeredPolicy) return
+  let registration = ''
+  onSessionReady(async (_token, snapshot) => {
+    ++epoch
+    registration = ''
+    for (const map of [runs, labels, slots, pending, stoppingReports, ended, waking]) map.clear()
+    clearAgentCalls()
+    if (snapshot) {
+      for (const label of snapshot.labels) labels.add(label)
+      for (const [id, agent] of Object.entries(snapshot.entries)) {
+        labels.add(agent.label)
+        const slot = active(agent.state) ? Symbol() : null
+        if (slot) slots.add(slot)
+        runs.set(id, newRun({ ...agent }, slot))
+      }
+    }
+    await publish()
+  })
+  onPolicyChange(async token => {
+    if (!live.on) { registration = ''; return }
+    const policy = live.status?.policy
+    const mode = policy?.CLAUDEX_WORKER_MODE === 'read' ? 'read' : 'edit'
+    const signature = JSON.stringify([mode, policy?.CLAUDEX_TIERS, policy?.CLAUDEX_ADVERSARY_MODEL])
+    if (registration === signature) return
     for (const tier of tiers) {
       if (!isCurrent(token)) return
-      if (!enabled(tier)) continue
+      if (!tierEnabled(tier, policy)) continue
+      const access = tier === 'adversary' ? 'read' : mode
+      const selected = tier === 'adversary' ? adversaryModel(policy) : { family: tier, effort: efforts[tier] }
       await contextCurrent().registerAgent({
-        name: `gpt-${tier}`,
+        name: `gpt-${tier}`, model: `gpt-${selected.family}`,
         description: `${descriptions[tier]} Runs on GPT through claudex; use only when the claudex policy or the user permits GPT.`,
-        prompt: mode() === 'read' ? READ_PROMPT : WRITE_PROMPT,
-        tools: toolsFor(mode()), model: `gpt-${tier}`, effort: efforts[tier], maxTurns: 200,
+        prompt: tier === 'adversary' ? ADVERSARY_PROMPT : access === 'read' ? READ_PROMPT : WRITE_PROMPT,
+        tools: toolsFor(access), effort: (['low', 'medium', 'high', 'xhigh', 'max'] as const).find(effort => effort === selected.effort),
+        maxTurns: 200,
       })
     }
-    if (isCurrent(token)) registeredPolicy = signature
-  }
-  onEnable(registerEnabled)
-  onPolicyChange(registerEnabled)
-  onSessionReady(async () => { missing.clear() })
-  onTick(async token => {
-    const candidates = Object.entries(live.agents).filter(([id]) => !resuming.has(id))
-    if (!candidates.length) return
-    const running = new Set((await contextCurrent().listAgents()).filter(agent =>
-      isLive(agent.status) && tierOf(agent.type)).map(agent => agent.id))
-    if (!isCurrent(token)) return
-    const next = { ...live.agents }
-    for (const [id, agent] of candidates) {
-      if (!running.has(id) && !resuming.has(id) && next[id] === agent) delete next[id]
-    }
-    if (Object.keys(next).length !== Object.keys(live.agents).length) {
-      live.agents = next
-      void contextCurrent().publishAgents(next)
-      contextCurrent().agentsChanged()
-    }
+    if (isCurrent(token)) registration = signature
   })
+  onTick(reconcile)
   on('agent.offer', { agent: /^claudex:gpt-/ }, ($, e, next) => {
     const tier = tierOf(e.agent)
-    return tier && !enabled(tier) ? { isOffered: false } : next(e)
+    return tier && !tierEnabled(tier) ? { isOffered: false } : next(e)
   })
   on('agent.spawn', { subagentType: /^claudex:gpt-/ }, async ($, e, next) => {
     const tier = tierOf(e.subagentType)
     if (!tier) return next(e)
-    if (e.workflow) return { deny: `claudex: GPT agent types cannot run as Workflow agents; use claudex:relay-${tier} in Workflow scripts` }
-    if (e.isTeammate) return { deny: 'claudex: GPT agent types cannot join a team yet; spawn them as subagents' }
-    const token = await syncSessionCurrent()
-    if (!isCurrent(token)) throw new Error('activation changed during spawn')
-    if (next.signal.aborted) throw new Error('spawn cancelled')
+    if (e.isTeammate) return { deny: 'claudex: GPT agent types cannot join a team; spawn them as subagents' }
+    if (e.workflow && tier === 'adversary') return { deny: 'claudex: the adversary is not available as a Workflow agent' }
+    // Announce even preflight spawns so a racing GPT step can wait without guessing ownership from its tier.
+    let settled!: () => void
+    const flight = new Promise<void>(resolve => { settled = resolve })
+    pending.add(flight)
+    let slot: symbol | null = null
     const id = e.resume?.agentId
-    const resumeDeny = () => ({ deny: `claudex: cannot resume GPT agent ${id}: its confinement metadata is gone; spawn a new agent` })
-    if (id !== undefined && !agentFor(id)?.cwd && !live.retained[id]) return resumeDeny()
-    let label = `gpt-${tier}`
-    if (!e.resume) {
-      const request = modelRequest($.plugin.root, tier)
-      const probe = await $.process.run(request.argv, request.init).catch(() => null)
-      if (!isCurrent(token)) throw new Error('activation changed during spawn')
-      if (next.signal.aborted) throw new Error('spawn cancelled')
-      label = modelLabel(tier, probe?.exitCode === 0 ? probe.stdout : '')
-    }
-    const previous = admission
-    let unlock: () => void = () => {}
-    const held = new Promise<void>(resolve => { unlock = resolve })
-    // A timed-out waiter releases its own slot, never the earlier spawn's lock.
-    admission = previous.then(() => held)
+    let wake: symbol | undefined
     try {
-      let timedOut: () => void = () => {}
-      const timeout = new Promise<boolean>(resolve => { timedOut = () => resolve(false) })
-      const timer = $.clock.after(5000, timedOut)
-      let acquired: boolean
-      try { acquired = await Promise.race([previous.then(() => true), timeout]) }
-      finally { timer.cancel() }
-      if (!acquired) return { deny: 'claudex: another GPT agent spawn is in progress; retry' }
-      if (!isCurrent(token)) throw new Error('activation changed during spawn')
-      if (next.signal.aborted) throw new Error('spawn cancelled')
-      const running = (await $.agent.list()).filter(agent => isActive(agent.status) && tierOf(agent.type)).length
-      if (!isCurrent(token)) throw new Error('activation changed during spawn')
-      if (next.signal.aborted) throw new Error('spawn cancelled')
-      const request = admitRequest($.plugin.root, tier, running)
-      const result = await $.process.run(request.argv, request.init)
-      if (!isCurrent(token)) throw new Error('activation changed during spawn')
-      if (next.signal.aborted) throw new Error('spawn cancelled')
-      if (result.exitCode !== 0) return { deny: result.stderr || `claudex-worker admit failed (${result.exitCode})` }
-      if (id !== undefined) {
-        const prior = agentFor(id), kept = live.retained[id]
-        const cwd = prior?.cwd ?? kept?.cwd
-        if (!cwd) return resumeDeny()
-        const access = mode() === 'read' || kept?.mode === 'read' || prior?.mode === 'read' ? 'read' : 'edit'
-        const session = live.session
-        resuming.add(id)
-        try {
-          await record(id, { ...entry(tier, cwd, prior ? prior.prompt : kept?.prompt ?? null, access, prior?.model ?? `gpt-${tier}`),
-            thinking: prior?.thinking ?? {} })
-          if (!isCurrent(token)) throw new Error('activation changed during spawn')
-          if (next.signal.aborted) throw new Error('spawn cancelled')
-          const resumed = await next(e)
-          if (resumed.deny && live.session === session) restore(id, prior)
-          return resumed
-        } catch (error) { if (live.session === session) restore(id, prior); throw error }
-        finally { resuming.delete(id) }
+      const token = await syncSessionCurrent()
+      const at = epoch
+      pending.add(flight)
+      const status = statusRequest($.plugin.root)
+      const policy = parseStatus(await $.process.run(status.argv, status.init)).policy
+      const check = () => {
+        if (!isCurrent(token)) throw new Error('session or activation changed during admission')
+        if (next.signal.aborted) throw new Error('spawn cancelled')
       }
-      pending = { tier, cwd: e.cwd ?? contextCurrent().cwd, prompt: e.prompt, mode: mode() }
-      try {
-        const agent = entry(tier, pending.cwd, pending.prompt, pending.mode, label)
-        const spawned = await next({ ...e, model: label })
-        if (spawned.agentId && isCurrent(token)) {
-          const prior = agentFor(spawned.agentId)
-          record(spawned.agentId, { ...agent, final: prior?.final ?? agent.final,
-            thinking: prior?.thinking ?? agent.thinking })
+      check()
+      if (policy.CLAUDEX !== 'on') return { deny: 'claudex: claudex is disabled (CLAUDEX=off); not using GPT' }
+      if (!tierEnabled(tier, policy)) return { deny: `claudex: tier '${tier === 'adversary' ? adversaryModel(policy).family : tier}' is not enabled (CLAUDEX_TIERS=${policy.CLAUDEX_TIERS})` }
+      const prior = id === undefined ? undefined : runFor(id)
+      if (id !== undefined && (!prior || prior.agent.tier !== tier || prior.agent.cwdError || !prior.agent.cwd || prior.agent.workflow)) {
+        return { deny: `claudex: cannot resume GPT agent ${id}: its confinement metadata is unavailable; spawn a new agent` }
+      }
+      if (prior?.slot || (id !== undefined && waking.has(id))) return { deny: `claudex: agent ${id} is already running` }
+      const parsedLimit = Number(policy.CLAUDEX_MAX_PARALLEL)
+      const limit = Number.isInteger(parsedLimit) && parsedLimit >= 1 && parsedLimit <= 16 ? parsedLimit : 4
+      if (slots.size >= limit) return { deny: `claudex: ${limit} GPT agents already running (CLAUDEX_MAX_PARALLEL=${limit})` }
+      slot = Symbol()
+      slots.add(slot)
+      if (id !== undefined) { wake = slot; waking.set(id, slot) }
+      agentsChanged(runningCount())
+      const access = policy.CLAUDEX_WORKER_MODE === 'read' || prior?.agent.mode === 'read' || tier === 'adversary' ? 'read' : 'edit'
+      const parentCwd = (e.parentAgentId ? agentFor(e.parentAgentId)?.cwd : undefined) ?? contextCurrent().cwd
+      const supplied = suppliedCwd(e)
+      const cwd = await checkedCwd($, access, prior?.agent.cwd ?? supplied ?? parentCwd)
+      check()
+      const probe = modelsRequest($.plugin.root)
+      const catalog = await $.process.run(probe.argv, probe.init).then(parseModels).catch(() => null)
+      check()
+      // Resume cannot rewrite a model in the engine. Its wire model is pinned here for the new run.
+      const selected = resolveModel(tier, catalog, policy)
+      const now = await $.clock.now()
+      check()
+      const run = newRun({ tier, mode: access, cwd, prompt: prior ? prior.agent.prompt : e.prompt, final: prior?.agent.final ?? null,
+        model: selected.model, label: selected.model.slug, effort: selected.effort, workflow: !!e.workflow,
+        started: now, lastActive: now, state: 'running' }, slot)
+      if (prior) { run.retained = prior.retained; run.seen = prior.seen; run.priorTurn = prior.turnId ?? prior.priorTurn }
+      if (e.workflow) {
+        const request = instructionsRequest($.plugin.root, cwd)
+        const instructions = checkedOutput(await $.process.run(request.argv, request.init), 'instructions')
+        check()
+        run.history = startHistory(cwd, instructions, e.prompt)
+      }
+      labels.add(run.agent.label)
+      if (prior) labels.add(prior.agent.label)
+      void publish()
+      const spawned = await next(e.resume ? e : { ...e, model: run.agent.label })
+      if (!spawned.deny && spawned.agentId && at === epoch) {
+        const agentId = spawned.agentId
+        runs.set(agentId, run)
+        slot = null
+        for (const fn of bound) {
+          try { fn(agentId, e, next.origin, run.agent) }
+          catch { /* A subscriber cannot deny an already started agent. */ }
         }
-        return spawned
-      } finally { pending = null }
+        // The worktree may only be visible on the returned agent. Pin its run by id
+        // immediately, but do not allow requests or tools until the directory is verified.
+        if (!e.workflow && !prior && !supplied) {
+          run.prepare = (async () => {
+            const listed = await $.agent.list().catch(() => [])
+            const actual = listed.find(info => info.id === agentId)?.cwd
+            if (actual && actual !== cwd) {
+              try { run.agent.cwd = await checkedCwd($, access, actual) }
+              catch { run.agent.cwdError = 'the agent working directory could not be verified' }
+            }
+          })()
+          try { await run.prepare } finally { run.prepare = undefined }
+        }
+        if (at !== epoch) return spawned
+        await publish()
+      }
+      return spawned
     } catch (error) {
-      return { deny: `claudex: admission failed: ${error instanceof Error ? error.message : String(error)}` }
-    } finally { unlock() }
+      return { deny: `claudex: ${error instanceof Error ? error.message : 'admission failed'}` }
+    } finally {
+      if (slot !== null && slots.delete(slot)) agentsChanged(runningCount())
+      if (id !== undefined && wake !== undefined && waking.get(id) === wake) waking.delete(id)
+      pending.delete(flight); settled()
+    }
   }).catch(() => ({ deny: 'claudex: admission failed' }))
+  on('turn.complete', ($, e, next) => {
+    const id = e.agentId
+    if (!id) return next(e)
+    const run = runFor(id)
+    if (run && ended.get(id) !== e.turnId && run.priorTurn !== e.turnId && (!run.turnId || run.turnId === e.turnId)) {
+      ended.set(id, e.turnId)
+      if (!run.reported && !run.agent.workflow && e.isAborted) stoppingReports.set(id, (stoppingReports.get(id) ?? 0) + 1)
+      if (run.slot) finish(id, run)
+    }
+    return next(e)
+  })
+  on('agent.report', { subagentType: /^claudex:gpt-/ }, ($, e, next) => {
+    const run = runFor(e.agentId)
+    if (run && !run.agent.workflow && tierOf(e.subagentType) === run.agent.tier) {
+      const late = stoppingReports.get(e.agentId) ?? 0
+      if (e.status === 'stopped' && late) {
+        if (late === 1) stoppingReports.delete(e.agentId)
+        else stoppingReports.set(e.agentId, late - 1)
+      } else {
+        run.reported = true
+        if (run.slot) finish(e.agentId, run)
+      }
+    }
+    return next(e)
+  })
 }
