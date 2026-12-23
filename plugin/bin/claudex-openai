@@ -1,0 +1,1015 @@
+#!/usr/bin/env python3
+"""Own the sign-in, credential files, and direct OpenAI transport."""
+import base64
+from contextlib import contextmanager
+import ctypes
+import fcntl
+import hashlib
+import hmac
+import http.client
+import http.server
+import json
+import math
+import os
+from pathlib import Path
+import pwd
+import re
+import resource
+import secrets
+import signal
+import ssl
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+import urllib.parse
+import uuid
+
+API = "https://api.openai.com/v1"
+ISSUER = "https://auth.openai.com"
+SCOPE = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+PLAN_SCOPE = "chatgpt.tokens.use.direct"
+ACCOUNTS = "/api/accounts"
+USER_AGENT = "claudex/1.0 (Claude Code mod; third-party harness)"
+NEED_LOGIN = "ChatGPT sign-in needed; run /claudex login"
+EXPIRED = "ChatGPT sign-in expired; run /claudex login"
+TEMPORARY = "OpenAI connection failed or timed out"
+TERMINAL_CODES = frozenset({"invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired",
+                            "refresh_token_invalidated", "refresh_token_reused"})
+TERMINAL_EVENTS = frozenset({"response.completed", "response.incomplete", "response.failed"})
+BODY_LIMIT = 32 * 1024 * 1024
+EVENT_LIMIT = 16 * 1024 * 1024
+JSON_LIMIT = 4 * 1024 * 1024
+LOCAL_FLAGS = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+LOCAL_ENDPOINT = re.compile(r"http://127\.0\.0\.1:([0-9]{1,5})")
+# Long segments only, so host names and version numbers stay readable.
+JWT = re.compile(r"(?<![\w-])[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]*(?![\w-])")
+JWT_PART = re.compile(r"[A-Za-z0-9_-]+")
+REF = re.compile(r"[A-Za-z0-9_-]{1,64}")
+TOKEN = re.compile(r"[\x21-\x7e]+")
+NEWLINE = re.compile(rb"\r\n|\r|\n")
+MODEL_TTL = 6 * 3600
+REFRESH_LIFETIME = 30 * 86400  # Documented; the token response does not carry it.
+CONNECT_TIMEOUT = 30
+DEFAULT_CONTEXT = 272000
+SLUG = re.compile(r"gpt-([0-9]+)(?:\.([0-9]+))?-(luna|terra|sol|astra)")
+RETIRED = "gpt-5.6-terra"
+FALLBACK = {family: dict(slug=slug, persistent=family == "astra", context=DEFAULT_CONTEXT)
+            for family, slug in (("luna", "gpt-6-luna"), ("terra", "gpt-6.1-terra"),
+                                 ("sol", "gpt-6.2-sol"), ("astra", "gpt-6.3-astra"))}
+SECRET_FIELDS = ("access_token", "refresh_token", "id_token")
+LOADED_SECRETS = set()
+DEFAULT_BACKOFF = (1, 3)
+AUTH_FIELDS = ("v", "login_id", "generation", "client_id", "access_token", "refresh_token", "scope",
+               "expires_at", "refresh_expires_at", "saved_at", "needs_login")
+
+
+class Failure(Exception):
+    def __init__(self, message, code=1):
+        super().__init__(message)
+        self.code = code
+
+
+class Temporary(Failure):
+    def __init__(self, message=TEMPORARY):
+        super().__init__(message, 5)
+
+
+def harden():
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    if ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE
+        raise Failure("could not protect the OpenAI helper process")
+    os.umask(0o077)
+    os.environ.pop("SSLKEYLOGFILE", None)
+
+
+def protect_secrets(obj):
+    for name in SECRET_FIELDS:
+        value = obj.get(name)
+        if isinstance(value, str) and value:
+            LOADED_SECRETS.add(value)
+
+
+def secret_pattern():
+    # Longest first so a shorter credential cannot obscure part of a longer one.
+    if not LOADED_SECRETS:
+        return None
+    ordered = sorted(LOADED_SECRETS, key=len, reverse=True)
+    return re.compile("|".join(map(re.escape, ordered)))
+
+
+def redact(text):
+    pattern = secret_pattern()
+    return pattern.sub("[redacted]", text) if pattern else text
+
+
+def redact_event(value, pattern):
+    if isinstance(value, str):
+        return pattern.sub("[redacted]", value)
+    if isinstance(value, dict):
+        return {pattern.sub("[redacted]", k): redact_event(v, pattern) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact_event(v, pattern) for v in value]
+    return value
+
+
+def clean_error(text):
+    def strip_controls(value):
+        return "".join(c for c in value if unicodedata.category(c) not in {"Cc", "Cf", "Cs", "Zl", "Zp"})
+
+    text = strip_controls(JWT.sub("[redacted]", redact(text)))
+    return JWT.sub("[redacted]", redact(text)).strip()[:300] or "OpenAI helper failed"
+
+
+class OutputClosed(Exception):
+    pass
+
+
+def emit_line(text):
+    try:
+        sys.stdout.buffer.write(text.encode("utf-8") + b"\n")
+        sys.stdout.buffer.flush()
+    except BrokenPipeError:
+        raise OutputClosed from None
+
+
+def compact(obj):
+    return json.dumps(obj, separators=(",", ":"), allow_nan=False)
+
+
+def reject_constant(_):
+    raise ValueError("invalid JSON constant")
+
+
+def parse_json(raw):
+    return json.loads(raw, parse_constant=reject_constant)
+
+
+def object_json(raw):
+    value = parse_json(raw)
+    if not isinstance(value, dict):
+        raise ValueError("expected a JSON object")
+    return value
+
+
+class Alarm(BaseException):
+    # A hard deadline must escape stdlib handlers that catch Exception (notably HTTPServer).
+    pass
+
+
+@contextmanager
+def deadline(seconds, error):
+    remaining, _ = signal.getitimer(signal.ITIMER_REAL)
+    if remaining and remaining <= seconds:
+        yield
+        return
+    alarm = Alarm()
+
+    def handler(*_):
+        raise alarm
+
+    started = time.monotonic()
+    previous = signal.signal(signal.SIGALRM, handler)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    except Alarm as exc:
+        if exc is not alarm:
+            raise
+        raise error from None
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        if remaining:
+            signal.setitimer(signal.ITIMER_REAL, max(0.000001, remaining - (time.monotonic() - started)))
+
+
+def test_endpoint(key, default):
+    if key not in os.environ:
+        return default
+    match = LOCAL_ENDPOINT.fullmatch(os.environ[key])
+    if not match or not 0 < int(match[1]) < 65536:
+        raise Failure("test endpoint must be http://127.0.0.1:<port>")
+    return f"http://127.0.0.1:{int(match[1])}"
+
+
+class Paths:
+    def __init__(self):
+        self.api, self.issuer, self.backoff = API, ISSUER, DEFAULT_BACKOFF
+        real_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        home = Path(os.environ.get("HOME") or real_home)
+        self.cred = (Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "claudex").resolve()
+        self.auth = self.cred / "auth.json"
+        self.registration = self.cred / "siwc-registration.json"
+        self.pending = self.cred / "login.pending"
+        state_base = Path(os.environ.get("XDG_STATE_HOME") or home / ".local/state")
+        self.state = Path(os.environ.get("CLAUDEX_STATE_DIR") or state_base / "claudex")
+        self.models = self.state / "models.json"
+        if os.environ.get("CLAUDEX_TEST") == "1":
+            if self.cred == (real_home / ".config/claudex").resolve():
+                raise Failure("test mode refuses the real claudex credential root")
+            self.api = test_endpoint("CLAUDEX_TEST_API", API)
+            self.issuer = test_endpoint("CLAUDEX_TEST_AUTH", ISSUER)
+            if "CLAUDEX_TEST_BACKOFF" in os.environ:
+                try:
+                    values = tuple(map(float, os.environ["CLAUDEX_TEST_BACKOFF"].split(",")))
+                    if len(values) != 2 or any(not math.isfinite(n) or n < 0 for n in values):
+                        raise ValueError
+                    self.backoff = values
+                except ValueError:
+                    raise Failure("invalid test retry delays") from None
+
+
+def read_local(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | LOCAL_FLAGS)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise Failure(f"could not open {path.name}; expected a regular file, not a symlink") from None
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise Failure(f"{path.name} is not a regular file")
+        raw = f.read(JSON_LIMIT + 1)
+    if len(raw) > JSON_LIMIT:
+        raise Failure(f"{path.name} is too large")
+    try:
+        return object_json(raw)
+    except (ValueError, RecursionError):
+        raise Failure(f"{path.name} is not a valid JSON object") from None
+
+
+def check_target(path):
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise Failure(f"{path.name} is not a regular file; symlinks are refused")
+    except FileNotFoundError:
+        pass
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def save_local(path, data):
+    check_target(path)
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(compact(data).encode("utf-8") + b"\n")
+            f.flush()
+            os.fsync(f.fileno())
+        check_target(path)
+        os.replace(temp, path)
+        sync_dir(path.parent)
+    finally:
+        try:
+            os.unlink(temp)
+        except FileNotFoundError:
+            pass
+
+
+@contextmanager
+def lock_dir(directory, name, *, blocking=True):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(directory / name, os.O_RDWR | os.O_CREAT | LOCAL_FLAGS, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Failure(f"{name} is not a regular file")
+        fcntl.flock(fd, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def auth_lock(paths, *, blocking=True):
+    return lock_dir(paths.cred, "auth.lock", blocking=blocking)
+
+
+def auth_load(paths):
+    auth = read_local(paths.auth)
+    if auth is None:
+        return None
+    protect_secrets(auth)
+    login_id = auth.get("login_id")
+    generation = auth.get("generation")
+    if (auth.get("v") != 1 or not isinstance(login_id, str) or not REF.fullmatch(login_id) or
+            type(generation) is not int or not 0 <= generation < 10**20 or redact(login_id) != login_id or
+            not all(isinstance(auth.get(k), str) and TOKEN.fullmatch(auth[k])
+                    for k in ("access_token", "refresh_token", "client_id")) or
+            type(auth.get("expires_at")) is not int or
+            (auth.get("refresh_expires_at") is not None and type(auth["refresh_expires_at"]) is not int)):
+        raise Failure("auth.json is invalid; run /claudex login")
+    return {field: auth.get(field) for field in AUTH_FIELDS}
+
+
+def is_expired(auth):
+    expiry = auth.get("refresh_expires_at")
+    return auth.get("needs_login") is True or (expiry is not None and expiry <= time.time())
+
+
+def auth_required(paths):
+    auth = auth_load(paths)
+    if auth is None:
+        raise Failure(NEED_LOGIN, 3)
+    if is_expired(auth):
+        raise Failure(EXPIRED, 3)
+    return auth
+
+
+def auth_status(paths):
+    auth = auth_load(paths)
+    left = None
+    if auth is None:
+        state = "none"
+    else:
+        state = "expired" if is_expired(auth) else "ok"
+        if auth.get("refresh_expires_at") is not None:
+            left = max(0, (auth["refresh_expires_at"] - int(time.time())) // 86400)
+    emit_line(compact(dict(state=state, days_left=left)))
+
+
+@contextmanager
+def connection(url, method, *, timeout, body=None, headers=None):
+    endpoint = urllib.parse.urlsplit(url)
+    if endpoint.scheme == "https":
+        conn = http.client.HTTPSConnection(endpoint.hostname, endpoint.port, timeout=timeout,
+                                           context=ssl.create_default_context())
+    else:
+        conn = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=timeout)
+    try:
+        # A long wait is right for a thinking model, not for reaching the host.
+        conn.timeout = min(timeout, CONNECT_TIMEOUT)
+        conn.connect()
+        conn.sock.settimeout(timeout)
+        conn.request(method, endpoint.path, body=body, headers={"User-Agent": USER_AGENT, **(headers or {})})
+        with conn.getresponse() as response:
+            yield response
+    except (OSError, http.client.HTTPException) as exc:
+        # Never propagate the exception's text; some transports include headers.
+        raise Temporary() from exc
+    finally:
+        conn.close()
+
+
+def response_object(response, *, optional=False):
+    data = response.read(JSON_LIMIT + 1)
+    if len(data) <= JSON_LIMIT:
+        try:
+            return object_json(data)
+        except (ValueError, RecursionError):
+            pass
+    if optional:
+        return {}
+    raise Failure("OpenAI returned an invalid JSON response")
+
+
+def oauth(paths, action, fields, *, timeout=30):
+    url = paths.issuer + ACCOUNTS + "/oauth/" + action
+    body = urllib.parse.urlencode(fields).encode("ascii")
+    with connection(url, "POST", timeout=timeout, body=body,
+                    headers={"Content-Type": "application/x-www-form-urlencoded"}) as response:
+        if action == "revoke":
+            return response.status, {}
+        return response.status, response_object(response, optional=response.status != 200)
+
+
+def oauth_error(data):
+    code = data.get("error")
+    return code if isinstance(code, str) else "unknown_error"
+
+
+def from_b64u(value, limit):
+    if not isinstance(value, str) or len(value) > limit or not JWT_PART.fullmatch(value):
+        raise ValueError
+    return base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
+
+
+def verify_id_token(paths, jwt, client, nonce):
+    try:
+        if not isinstance(jwt, str) or len(jwt) > 65536:
+            raise ValueError
+        header64, claims64, signature64 = jwt.split(".")
+        header = object_json(from_b64u(header64, 4096))
+        kid = header.get("kid")
+        if header.get("alg") != "RS256" or not isinstance(kid, str) or not kid or header.get("crit"):
+            raise ValueError
+        sig_bytes = from_b64u(signature64, 1400)
+        with connection(paths.issuer + "/.well-known/jwks.json", "GET", timeout=30) as response:
+            if response.status != 200:
+                raise Failure("OpenAI's signing keys could not be fetched")
+            keys = response_object(response).get("keys")
+        if not isinstance(keys, list):
+            raise ValueError
+        keys = [key for key in keys if isinstance(key, dict) and key.get("kid") == kid]
+        if len(keys) != 1:
+            raise ValueError
+        key = keys[0]
+        if key.get("kty") != "RSA" or key.get("alg", "RS256") != "RS256" or key.get("use", "sig") != "sig":
+            raise ValueError
+        n = int.from_bytes(from_b64u(key.get("n"), 1400), "big")
+        e = int.from_bytes(from_b64u(key.get("e"), 8), "big")
+        size = n.bit_length()
+        width = (size + 7) // 8
+        signature = int.from_bytes(sig_bytes, "big")
+        if (not 2048 <= size <= 8192 or not n & 1 or not 3 <= e < 2**32 or not e & 1 or
+                len(sig_bytes) != width or signature >= n):
+            raise ValueError
+        digest = hashlib.sha256((header64 + "." + claims64).encode("ascii")).digest()
+        digest_info = bytes.fromhex("3031300d060960864801650304020105000420") + digest
+        expected = b"\x00\x01" + b"\xff" * (width - len(digest_info) - 3) + b"\x00" + digest_info
+        actual = pow(signature, e, n).to_bytes(width, "big")
+        if not hmac.compare_digest(actual, expected):
+            raise ValueError
+        claims = object_json(from_b64u(claims64, 60000))
+        aud = claims.get("aud")
+        exp = claims.get("exp")
+        if (claims.get("iss") not in (ISSUER, ISSUER + "/") or
+                not (aud == client or isinstance(aud, list) and client in aud) or
+                type(exp) not in (int, float) or not math.isfinite(exp) or exp <= time.time() or
+                claims.get("nonce") != nonce):
+            raise ValueError
+    except (ValueError, OverflowError, RecursionError):
+        raise Failure("OpenAI ID token did not validate") from None
+
+
+def build_auth(tokens, client, login_id, old=None):
+    old = old or {}
+    protect_secrets(tokens)
+    access = tokens.get("access_token")
+    refresh = tokens.get("refresh_token", old.get("refresh_token"))
+    scope = tokens.get("scope", old.get("scope"))
+    if not isinstance(scope, str) or PLAN_SCOPE not in scope.split():
+        raise Failure("ChatGPT plan use was not allowed")
+    expiry = tokens.get("expires_in")
+    if (not all(isinstance(t, str) and TOKEN.fullmatch(t) for t in (access, refresh)) or
+            type(expiry) is not int or expiry <= 0):
+        raise Failure("OpenAI returned invalid token fields")
+    now = int(time.time())
+    refresh_exp = tokens.get("refresh_expires_at")
+    if type(refresh_exp) is not int:
+        lifetime = tokens.get("refresh_expires_in")
+        if type(lifetime) is int:
+            refresh_exp = now + lifetime
+        else:
+            refresh_exp = now + REFRESH_LIFETIME if "refresh_token" in tokens else old.get("refresh_expires_at")
+    return dict(v=1, login_id=login_id, generation=old.get("generation", -1) + 1, client_id=client,
+                access_token=access, refresh_token=refresh, scope=scope, expires_at=now + expiry,
+                refresh_expires_at=refresh_exp, saved_at=now, needs_login=False)
+
+
+class CallbackServer(http.server.HTTPServer):
+    def __init__(self, state):
+        self.state, self.answer = state, None
+        try:
+            super().__init__(("127.0.0.1", 1455), LoginCallback)
+        except OSError:
+            super().__init__(("127.0.0.1", 0), LoginCallback)
+        self.timeout = 0.2
+
+    def get_request(self):
+        sock, address = super().get_request()
+        sock.settimeout(10)
+        return sock, address
+
+    def finish_request(self, request, address):
+        try:
+            with deadline(10, Failure("sign-in callback timed out")):
+                super().finish_request(request, address)
+        except Failure:
+            pass
+
+    def handle_error(self, _request, _address):
+        pass
+
+
+class LoginCallback(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        callback = urllib.parse.urlsplit(self.path)
+        query = urllib.parse.parse_qs(callback.query, keep_blank_values=True)
+        flat = {k: values[0] for k, values in query.items() if len(values) == 1}
+        ok = (callback.path == "/auth/callback" and len(flat) == len(query) and
+              hmac.compare_digest(flat.get("state", "").encode(), self.server.state.encode()))
+        if ok:
+            self.server.answer = flat
+        self.send_response(200 if ok else 400)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        self.wfile.write(b"claudex: done, you can close this tab." if ok else b"claudex: not a valid callback")
+
+
+def require_pending(paths, attempt):
+    if (read_local(paths.pending) or {}).get("attempt") != attempt:
+        raise Failure("ChatGPT sign-in attempt was superseded")
+
+
+def login(paths, no_browser):
+    attempt = secrets.token_hex(16)
+    with auth_lock(paths):
+        check_target(paths.auth)
+        saved = read_local(paths.registration) or {}
+        registration = {k: saved[k] for k in ("client_id", "ext_agent_host_id") if k in saved}
+        if any(not isinstance(value, str) or not TOKEN.fullmatch(value) for value in registration.values()):
+            raise Failure("siwc-registration.json has invalid registration fields")
+        if "ext_agent_host_id" not in registration:
+            registration["ext_agent_host_id"] = "urn:uuid:" + str(uuid.uuid4())
+            save_local(paths.registration, registration)
+        save_local(paths.pending, {"attempt": attempt})
+    timed_out = False
+    try:
+        login_flow(paths, attempt, registration, no_browser)
+    except Alarm:
+        timed_out = True
+        raise
+    finally:
+        try:
+            with auth_lock(paths, blocking=not timed_out):
+                if (read_local(paths.pending) or {}).get("attempt") == attempt:
+                    paths.pending.unlink()
+                    sync_dir(paths.cred)
+        except BlockingIOError:
+            if not timed_out:
+                raise
+    emit_line("OK signed in")
+
+
+def login_flow(paths, attempt, registration, no_browser):
+    state, nonce, verifier = (secrets.token_urlsafe(48) for _ in range(3))
+    with CallbackServer(state) as server:
+        redirect = f"http://127.0.0.1:{server.server_port}/auth/callback"
+        registered = registration.get("client_id")
+        client = registered or "dynamic_agent_client"
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=")
+        params = dict(client_id=client, ext_agent_host_id=registration["ext_agent_host_id"],
+                      response_type="code", redirect_uri=redirect, scope=SCOPE, resource=API,
+                      state=state, nonce=nonce, code_challenge_method="S256", code_challenge=challenge)
+        if not registered:
+            params["agent_name_hint"] = "claudex"
+        url = paths.issuer + ACCOUNTS + "/authorize?" + urllib.parse.urlencode(params)
+        emit_line("URL " + url)
+        if not no_browser:
+            try:
+                subprocess.Popen(["xdg-open", url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError:
+                pass
+        while server.answer is None:
+            require_pending(paths, attempt)
+            server.handle_request()
+        answer = server.answer
+    if "error" in answer:
+        error = oauth_error(answer)
+        raise Failure(f"authorization refused: {error}", 6 if error == "access_denied" else 1)
+    code = answer.get("code")
+    if code:
+        LOADED_SECRETS.add(code)
+    issued = answer.get("client_id") or registered
+    if not isinstance(issued, str) or not TOKEN.fullmatch(issued) or not code:
+        raise Failure("OpenAI callback did not complete registration")
+    if registered and issued != registered:
+        raise Failure("OpenAI callback changed the registered client_id")
+    with auth_lock(paths):
+        require_pending(paths, attempt)
+        registration["client_id"] = issued
+        save_local(paths.registration, registration)
+    status, tokens = oauth(paths, "token", dict(grant_type="authorization_code", client_id=issued, code=code,
+                                                code_verifier=verifier, redirect_uri=redirect, resource=API))
+    if status != 200:
+        raise Failure(f"OpenAI token exchange failed: {oauth_error(tokens)}")
+    new_auth = build_auth(tokens, issued, attempt)
+    verify_id_token(paths, tokens.get("id_token"), issued, nonce)
+    with auth_lock(paths):
+        require_pending(paths, attempt)
+        save_local(paths.auth, new_auth)
+
+
+def logout(paths):
+    if not paths.cred.exists():
+        emit_line("OK signed out")
+        return
+    with auth_lock(paths):
+        check_target(paths.auth)
+        try:
+            auth = read_local(paths.auth)
+        except Failure:
+            auth = None  # A corrupt regular credential file must still be removed.
+        if auth:
+            protect_secrets(auth)
+        check_target(paths.pending)
+        paths.pending.unlink(missing_ok=True)
+        paths.auth.unlink(missing_ok=True)
+        sync_dir(paths.cred)
+    ok = True
+    if auth and auth.get("refresh_token"):
+        try:
+            with deadline(10, Temporary()):
+                status, _ = oauth(paths, "revoke", dict(token=auth["refresh_token"],
+                                                        token_type_hint="refresh_token", client_id=auth.get("client_id")),
+                                  timeout=10)
+            ok = 200 <= status < 300
+        except Failure:
+            ok = False
+    emit_line("OK signed out" if ok else "OK signed out locally; remote revocation not confirmed")
+
+
+def refresh_worker(paths, login_id, generation):
+    with auth_lock(paths):
+        old = auth_required(paths)
+        if old["login_id"] != login_id:
+            raise Failure(NEED_LOGIN, 3)
+        if old["generation"] > generation:
+            return
+        if old["generation"] != generation:
+            raise Failure("ChatGPT sign-in generation changed; run /claudex login", 3)
+        status, tokens = oauth(paths, "token", dict(grant_type="refresh_token", client_id=old["client_id"],
+                                                    refresh_token=old["refresh_token"], resource=API))
+        if 500 <= status < 600:
+            raise Temporary("OpenAI token refresh temporarily failed")
+        if status != 200:
+            error = oauth_error(tokens)
+            if error in TERMINAL_CODES:
+                old["needs_login"] = True
+                save_local(paths.auth, old)
+                raise Failure(EXPIRED, 3)
+            raise Failure(f"OpenAI token refresh failed: {error}")
+        save_local(paths.auth, build_auth(tokens, old["client_id"], login_id, old))
+
+
+def refresh(paths, used):
+    # Never let cancellation of a Responses stream interrupt a rotating grant.
+    child = subprocess.Popen([sys.executable, "-I", str(Path(__file__).resolve()), "_refresh",
+                              "--login-id", used["login_id"], "--generation", str(used["generation"])],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+    try:
+        code = child.wait(timeout=41)
+    except subprocess.TimeoutExpired:
+        raise Temporary("OpenAI token refresh timed out") from None
+    if code == 5:
+        raise Temporary("OpenAI token refresh temporarily failed; try again")
+    if code == 3:
+        current = auth_load(paths)
+        raise Failure(EXPIRED if current and current["login_id"] == used["login_id"] else NEED_LOGIN, 3)
+    if code != 0:
+        raise Failure("OpenAI token refresh failed")
+    current = auth_required(paths)
+    if current["login_id"] != used["login_id"]:
+        raise Failure(NEED_LOGIN, 3)
+    return current
+
+
+def get_access(paths):
+    current = auth_required(paths)
+    if current["expires_at"] - time.time() < 300:
+        return refresh(paths, current)
+    return current
+
+
+def bearer(auth):
+    return {"Authorization": "Bearer " + auth["access_token"]}
+
+
+def wire_lines(response):
+    line = bytearray()
+    drop_lf = False
+    while True:
+        chunk = response.read1(64 * 1024)
+        if not chunk:
+            break
+        if drop_lf and chunk.startswith(b"\n"):
+            chunk = chunk[1:]
+        start = 0
+        for match in NEWLINE.finditer(chunk):
+            line += chunk[start:match.start()]
+            if len(line) > EVENT_LIMIT + 6:
+                raise Failure("OpenAI SSE event exceeds 16 MiB", 7)
+            yield bytes(line)
+            line.clear()
+            start = match.end()
+        line += chunk[start:]
+        if len(line) > EVENT_LIMIT + 6:
+            raise Failure("OpenAI SSE event exceeds 16 MiB", 7)
+        drop_lf = chunk.endswith(b"\r")
+    if line or response.length not in (None, 0):
+        raise Failure("OpenAI SSE stream ended with a partial line", 7)
+
+
+def events(response):
+    data = bytearray()
+    seen_data = False
+    first_line = True
+    for line in wire_lines(response):
+        if first_line:
+            if line.startswith(b"\xef\xbb\xbf"):
+                line = line[3:]
+            first_line = False
+        if not line:
+            if seen_data and data != b"[DONE]":
+                try:
+                    yield object_json(data.decode("utf-8"))
+                except (ValueError, RecursionError):
+                    raise Failure("OpenAI SSE event is not valid JSON", 7) from None
+            seen_data = False
+            data.clear()
+        elif line == b"data" or line.startswith(b"data:"):
+            part = line[5:] if line.startswith(b"data:") else b""
+            if part.startswith(b" "):
+                part = part[1:]
+            if seen_data:
+                data += b"\n"
+            data += part
+            seen_data = True
+            if len(data) > EVENT_LIMIT:
+                raise Failure("OpenAI SSE event exceeds 16 MiB", 7)
+    if seen_data:
+        raise Failure("OpenAI SSE stream ended with a partial event", 7)
+
+
+def http_error(response):
+    body = response_object(response, optional=True)
+    fields = body.get("error", body)
+    if not isinstance(fields, dict):
+        fields = {"code": fields} if isinstance(fields, str) else {}
+    parts = [x for k in ("code", "message") if isinstance(x := fields.get(k), str) and x]
+    return f"OpenAI HTTP {response.status}" + (": " + ": ".join(parts) if parts else ""), fields
+
+
+def rejected_model(paths, body, fields):
+    code, message = fields.get("code"), fields.get("message")
+    known = code in ("model_not_found", "unsupported_model", "unknown_model", "model_not_supported",
+                     "unsupported_model_for_resource", "invalid_model")
+    if not known and not isinstance(message, str):
+        return
+    try:
+        slug = object_json(body).get("model")
+        if model_version(slug) is None or redact(slug) != slug:
+            return
+        if not known:
+            named = r"['\"`]?" + re.escape(slug) + r"['\"`]?"
+            reason = r"unknown|not (?:found|supported)|does not exist|unsupported"
+            if fields.get("param") != "model":
+                reason = rf"\bmodel\s+{named}\s+(?:(?:is|was)\s+)?(?:{reason})|\b(?:unknown|unsupported)\s+model:?\s+{named}(?![\w.-])"
+            if not re.search(reason, message, re.I):
+                return
+        with deadline(1, Temporary()), lock_dir(paths.state, "models.lock"):
+            cache = load_models(paths)
+            cache["rejected"][slug] = int(time.time()) + MODEL_TTL
+            cache["dirty"] = True
+            save_local(paths.models, cache)
+    except (Failure, OSError, ValueError, RecursionError):
+        pass  # Preserve the original HTTP error even if the advisory cache is unwritable.
+
+
+def request(paths):
+    body = sys.stdin.buffer.read(BODY_LIMIT + 1)
+    if len(body) > BODY_LIMIT:
+        raise Failure("OpenAI request body exceeds 32 MiB", 7)
+    current = get_access(paths)
+    refreshed = emitted = terminal = False
+    retry = 0
+    while True:
+        force_refresh = False
+        try:
+            headers = {**bearer(current), "Content-Type": "application/json", "Accept": "text/event-stream"}
+            with connection(paths.api + "/responses", "POST", timeout=600, body=body, headers=headers) as response:
+                status = response.status
+                if status == 200:
+                    pattern = secret_pattern()
+                    for event in events(response):
+                        kind = event.get("type")
+                        if isinstance(kind, str) and kind in TERMINAL_EVENTS:
+                            if terminal:
+                                raise Failure("OpenAI SSE stream has more than one terminal event", 7)
+                            terminal = True
+                        try:
+                            line = compact(redact_event(event, pattern) if pattern else event)
+                        except (ValueError, RecursionError):
+                            raise Failure("OpenAI SSE event is not valid JSON", 7) from None
+                        emit_line(line)
+                        emitted = True
+                    if not terminal:
+                        raise Failure("OpenAI SSE stream ended without a terminal event", 7)
+                    return
+                if status == 401 and not refreshed:
+                    force_refresh = True
+                else:
+                    message, fields = http_error(response)
+                    if status in (502, 503):
+                        raise Temporary(message)
+                    if status == 401:
+                        raise Failure(message + "; run /claudex login", 3)
+                    if status == 429:
+                        raise Failure("ChatGPT plan limit: https://chatgpt.com/settings/usage; " + message, 4)
+                    if status in (400, 404):
+                        rejected_model(paths, body, fields)
+                    raise Failure(message, 7)
+        except Temporary:
+            if emitted:
+                raise Failure("OpenAI SSE connection failed before the stream ended", 7) from None
+            if retry == len(paths.backoff):
+                raise
+            time.sleep(paths.backoff[retry])
+            retry += 1
+            continue
+        if force_refresh:
+            current = refresh(paths, current)
+            refreshed = True
+
+
+def model_version(slug):
+    if not isinstance(slug, str) or len(slug) >= 64 or slug == RETIRED:
+        return None
+    match = SLUG.fullmatch(slug)
+    if not match:
+        return None
+    major, minor = int(match[1]), int(match[2] or 0)
+    if major > 2147483647 or minor > 2147483647:
+        return None
+    return major, minor, match[3]
+
+
+def normalize_models(raw):
+    if not isinstance(raw, list) or len(raw) > 256:
+        raise Failure("OpenAI returned an invalid model catalog")
+    rows = []
+    for item in raw:
+        if not isinstance(item, dict) or item.get("visibility") != "list" or item.get("supported_in_api") is False:
+            continue
+        slug = item.get("slug")
+        if model_version(slug) is None or redact(slug) != slug:
+            continue
+        context = item.get("context_window")
+        if type(context) is not int or context <= 0:
+            context = DEFAULT_CONTEXT
+        levels = item.get("supported_reasoning_levels")
+        persistent = isinstance(levels, list) and any(isinstance(x, dict) and x.get("effort") == "persistent" for x in levels)
+        rows.append(dict(slug=slug, persistent=persistent, context=context))
+    if not rows:
+        raise Failure("OpenAI returned no supported models")
+    return rows
+
+
+def load_models(paths):
+    try:
+        cache = read_local(paths.models) or {}
+    except (Failure, OSError):
+        cache = {}
+    raw = cache.get("rows")
+    rows = []
+    if isinstance(raw, list) and len(raw) <= 256:
+        for item in raw:
+            if isinstance(item, dict) and model_version(item.get("slug")) and type(item.get("context")) is int:
+                rows.append(dict(slug=item["slug"], context=item["context"], persistent=item.get("persistent") is True))
+    now = int(time.time())
+    rejected = cache.get("rejected")
+    if isinstance(rejected, dict):
+        rejected = {k: v for k, v in rejected.items() if model_version(k) and type(v) is int and v > now}
+    else:
+        rejected = {}
+    saved = cache.get("saved_at")
+    return dict(rows=rows, saved_at=saved if type(saved) is int else 0,
+                rejected=rejected, dirty=cache.get("dirty") is True)
+
+
+def model_map(cache):
+    best = {}
+    for row in cache["rows"]:
+        slug = row["slug"]
+        if slug in cache["rejected"]:
+            continue
+        major, minor, family = model_version(slug)
+        if family not in best or (major, minor) > best[family][0]:
+            best[family] = ((major, minor), row)
+    if not best:
+        sol = FALLBACK["sol"]
+        return {family: sol if row["slug"] in cache["rejected"] else row for family, row in FALLBACK.items()}
+    newest = max(version[0] for version, _ in best.values())
+    sol = best.get("sol", (None, FALLBACK["sol"]))[1]
+    return {family: best[family][1] if family in best and best[family][0][0] == newest else sol
+            for family in FALLBACK}
+
+
+def fetch_models(paths):
+    auth = get_access(paths)
+    for attempt in range(2):
+        with connection(paths.api + "/models", "GET", timeout=9, headers=bearer(auth)) as response:
+            if response.status == 200:
+                return normalize_models(response_object(response).get("models"))
+            if response.status != 401 or attempt:
+                raise Failure("OpenAI model catalog fetch failed")
+        auth = refresh(paths, auth)
+
+
+def models(paths, cached):
+    cache = load_models(paths)
+    age = max(0, int(time.time()) - cache["saved_at"]) if cache["saved_at"] else 0
+    source = "cache" if cache["rows"] else "fallback"
+    if not cached and (not cache["rows"] or cache["dirty"] or age >= MODEL_TTL):
+        try:
+            with deadline(9, Temporary()):
+                rows = fetch_models(paths)
+                with lock_dir(paths.state, "models.lock"):
+                    latest = load_models(paths)
+                    latest.update(rows=rows, saved_at=int(time.time()), dirty=latest["rejected"] != cache["rejected"])
+                    save_local(paths.models, latest)
+                cache, age, source = latest, 0, "backend"
+        except (Failure, OSError, ValueError, RecursionError):
+            pass
+    emit_line(compact(dict(models=model_map(cache), source=source, age_s=age)))
+
+
+def instructions(paths, cwd):
+    try:
+        fd = os.open(Path(cwd) / "CLAUDE.md", os.O_RDONLY | LOCAL_FLAGS)
+        with os.fdopen(fd, "rb") as f:
+            target = os.fstat(f.fileno())
+            if not stat.S_ISREG(target.st_mode):
+                return
+            try:
+                auth = paths.auth.stat()
+            except FileNotFoundError:
+                auth = None
+            if auth and os.path.samestat(auth, target):
+                return
+            raw = f.read(65536)
+    except OSError:
+        return
+    try:
+        result = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        if exc.reason == "unexpected end of data" and exc.end == len(raw):
+            raw = raw[:exc.start]
+        result = raw.decode("utf-8", errors="replace")
+    sys.stdout.buffer.write(result.encode("utf-8"))
+    sys.stdout.buffer.flush()
+
+
+def main(args):
+    harden()
+    if args[:1] == ["_refresh"]:
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, signal.SIG_IGN)
+        with deadline(40, Temporary("OpenAI token refresh timed out")):
+            if (len(args) == 5 and args[1] == "--login-id" and REF.fullmatch(args[2]) and
+                    args[3] == "--generation" and re.fullmatch(r"[0-9]{1,20}", args[4])):
+                return refresh_worker(Paths(), args[2], int(args[4]))
+            raise Failure("invalid OpenAI refresh invocation")
+    paths = Paths()
+    if args in (["login"], ["login", "--no-browser"]):
+        with deadline(600, Failure("timed out waiting for ChatGPT sign-in")):
+            login(paths, no_browser=len(args) == 2)
+    elif args == ["logout"]:
+        logout(paths)
+    elif args == ["auth-status"]:
+        auth_status(paths)
+    elif args in (["models"], ["models", "--cached"]):
+        models(paths, cached=len(args) == 2)
+    elif args == ["request"]:
+        request(paths)
+    elif len(args) == 3 and args[:2] == ["instructions", "--cwd"]:
+        instructions(paths, args[2])
+    else:
+        raise Failure("usage: claudex-openai login|logout|auth-status|models|request|instructions")
+
+
+def entry():
+    args = sys.argv[1:]
+    code = 0
+    try:
+        main(args)
+    except (OutputClosed, BrokenPipeError):
+        os._exit(0)  # Do not retry a buffered write during interpreter shutdown.
+    except BaseException as exc:
+        if isinstance(exc, Failure):
+            code = exc.code
+            message = str(exc)
+        elif isinstance(exc, KeyboardInterrupt):
+            code = 1
+            message = "OpenAI helper interrupted"
+        else:
+            code = 1
+            message = "OpenAI helper failed unexpectedly"
+        if args[:1] == ["request"] and code == 1:
+            code = 7
+        elif args[:1] == ["login"] and code != 6:
+            code = 1
+        try:
+            os.write(2, (clean_error(message) + "\n").encode("utf-8"))
+        except BaseException:
+            pass
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(entry())
