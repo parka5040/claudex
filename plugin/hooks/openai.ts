@@ -291,9 +291,9 @@ function finishItem(r: Reducer, state: StreamState, output: number, item: Item):
     if (item.status !== 'incomplete') {
       const final = item.arguments
       if (final !== undefined && typeof final !== 'string') throw new Error('invalid tool arguments: expected a JSON string')
-      const json = slot.args.length ? slot.args.join('') : final || '{}'
+      const json = final ?? (slot.args.join('') || '{}')
       const input = parseArguments(json)
-      if (final && final !== json) parseArguments(final)
+      if (final === undefined) item = { ...item, arguments: json }
       r.toolUses.push({ id: slot.id, name: slot.name, input })
       state.pendingCalls--
       chunks = [{ kind: 'tool', index: slot.index, id: slot.id, name: slot.name }, { kind: 'input', index: slot.index, json }]

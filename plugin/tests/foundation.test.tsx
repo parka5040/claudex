@@ -1,7 +1,8 @@
 import { expect, test } from 'claude-code/testing'
+import type { EngineInterface, HookOf, On } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
-import { statusLine } from '../hooks/session.ts'
-import { deferred, harness, spawn, start, status, stub } from './harness.ts'
+import { onSessionReady, publishRegistry, registerSession, statusLine } from '../hooks/session.ts'
+import { deferred, coreHarness as harness, spawn, start, status, stub } from './harness.ts'
 
 const command = ($: Engine, args = '') => $.command.run({ command: 'claudex', args, origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 120 } })
 
@@ -123,8 +124,12 @@ test('stale status cannot undo a newer switch and a new session clears the regis
   blocked = true
   const stale = command($, 'status'); await entered.promise
   off = true
-  expect((await command($, 'status')).text).toContain('off')
+  const newer = command($, 'status')
+  await h.clock.advance(0)
+  const countBeforeRelease = h.calls.filter(c => c.argv[1] === 'status').length
   hold.resolve(); await stale
+  expect((await newer).text).toContain('off')
+  expect(h.calls.filter(c => c.argv[1] === 'status')).toHaveLength(countBeforeRelease + 1)
   expect(h.state.get('claudex:on')?.value).toBe(false)
   h.opts.sessionId = 'session-b'
   await command($, 'status')
@@ -172,4 +177,39 @@ test('after logout a cancelled reader never hands a second invocation its old UR
   await command($, 'logout')
   expect((await command($, 'login')).text).not.toContain('attempt-1')
   released.resolve(); await closed.promise
+})
+
+test('an unapplied policy retries subscribers even without a new policy change', async ($, on) => {
+  let fail = true, calls = 0
+  const h = harness(on, { status: status(), async registerAgent() {
+    ++calls
+    if (fail) throw new Error('temporary registration failure')
+  } })
+  await start($)
+  fail = false
+  await command($, 'status')
+  expect(calls).toBeGreaterThan(1)
+  expect(h.agents.map(a => a.name)).toContain('gpt-sol')
+})
+
+test('registry read retries once and a double failure leaves stored metadata untouched until a new spawn', async () => {
+  let hook!: HookOf<'session.start'>, reads = 0
+  registerSession(((_name: string, handler: typeof hook) => { hook = handler }) as unknown as On)
+  const saved = { session: 'session-a', labels: ['gpt-6.2-sol'], entries: {} }
+  let stored = saved
+  onSessionReady(() => publishRegistry({ session: 'session-a', labels: [], entries: {} }))
+  const $ = {
+    plugin: { root: '/plugin' }, session: { id: async () => 'session-a' },
+    state: { get: async () => { ++reads; throw new Error('state unavailable') },
+      set: async (ref: { key: string }, value: typeof saved) => { if (ref.key === 'registry') stored = value; return { isSet: true, version: 1 } } },
+    command: { register: async () => ({}) }, clock: { every: () => ({ cancel() {} }) },
+    process: { run: async () => stub(JSON.stringify(status())) }, ui: { status() {}, toast() {} },
+  } as unknown as EngineInterface
+  const e = { cwd: '/repo', surface: null, isInteractive: false }
+  const next = (async () => ({ cwd: '/repo' })) as unknown as Parameters<typeof hook>[2]
+  await hook($, e, next)
+  expect(reads).toBe(2)
+  expect(stored).toBe(saved)
+  await publishRegistry({ ...saved, entries: { a: { tier: 'sol' } as never } })
+  expect(stored).toMatchObject({ entries: { a: { tier: 'sol' } } })
 })

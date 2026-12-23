@@ -1,7 +1,7 @@
 {
   "name": "claudex",
-  "description": "Opt-in GPT layer for Claude Code: GPT-6.3, GPT-6.2, GPT-6.1 and GPT-6 models as native subagents, headless workers and an adversarial reviewer, via a local sidecar proxy. Claude-native behaviour is untouched; nothing GPT happens unless the user asks.",
-  "version": "0.6.0",
+  "description": "Native GPT subagents and a read-only adversarial reviewer for Claude Code, using Sign in with ChatGPT.",
+  "version": "1.0.0",
   "engines": {"claude-code": ">=2.1.357"},
   "types": "./types/index.d.ts",
   "author": {

@@ -34,7 +34,6 @@ check_footprint() {
         'tool.call{tool=mcp__claudex__review}' \
         'tool.call{tool=mcp__claudex__verdict}' \
         'turn.complete' \
-        'agent.report{subagentType=/"^claudex:gpt-"/}' \
         'agent.report{subagentType=claudex:gpt-adversary}' \
         'turn.step' \
         'agent.spawn{subagentType=/"^claudex:gpt-"/}' \
@@ -83,7 +82,7 @@ check_footprint() {
                     case "$entry" in
                         '$.agent.list'|'$.agent.register'|'$.agent.spawn'|'$.clock.after'|'$.clock.every'|'$.clock.now'|\
                         '$.command.register'|'$.process.run'|'$.process.spawn'|'$.prompt.submit'|\
-                        '$.session.append'|'$.session.id'|'$.session.messages'|'$.state.get'|'$.state.set'|\
+                        '$.session.append'|'$.session.cwd'|'$.session.id'|'$.session.messages'|'$.state.get'|'$.state.set'|\
                         '$.store.delete'|'$.store.get'|'$.store.keys'|'$.store.set'|'$.tool.check'|'$.tool.list'|\
                         '$.tool.register'|'$.ui.close'|'$.ui.open'|'$.ui.resolve'|'$.ui.status'|'$.ui.toast') ;;
                         *) printf 'unexpected mod call: %s\n' "$entry" >&2; return 1 ;;
@@ -115,7 +114,7 @@ if [[ ${1:-} == --self-test ]]; then
 fi
 
 check_footprint "$output" || { printf '%s\n' "$output" >&2; exit 1; }
-printf 'mod footprint: exact 20 hooks; capability allow-list satisfied\n'
+printf 'mod footprint: exact 19 hooks; capability allow-list satisfied\n'
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/claudex-footprint.XXXXXXXX")
 [[ -n "$scratch" && -d "$scratch" ]] || { printf 'could not allocate isolated config\n' >&2; exit 1; }

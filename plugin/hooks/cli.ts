@@ -22,7 +22,7 @@ export const policyDescriptions: Record<string, string> = {
 export const policyKeys = Object.keys(policyDescriptions)
 export const logoutArgv = (root: string) => argv(root, 'logout')
 export const loginArgv = (root: string) => argv(root, 'login')
-export const requestArgv = (root: string, tier: Tier) => argv(root, 'request', '--tier', tier)
+export const requestArgv = (root: string, tier: Family) => argv(root, 'request', '--tier', tier)
 const argv = (root: string, ...args: string[]) => [`${root}/bin/claudex`, ...args]
 const command = (root: string, timeoutMs: number, ...args: string[]) => ({ argv: argv(root, ...args), init: { timeoutMs } })
 export const statusRequest = (root: string) => command(root, 10_000, 'status', '--json')

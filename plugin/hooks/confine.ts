@@ -1,7 +1,7 @@
 import type { EngineInterface, On, ToolCallResult } from 'claude-code'
-import { runFor, touch } from './agents.ts'
+import { ownershipError, runFor, touch } from './agents.ts'
 import type { Run } from './agents.ts'
-import { settleGptCall } from './approve.ts'
+import { recordConfinedCall, settleGptCall } from './approve.ts'
 import { resolveRequest, sandboxCommand } from './cli.ts'
 import { recordToolResult } from './history.ts'
 
@@ -31,14 +31,23 @@ async function guard<T extends Event>($: EngineInterface, e: T, next: (e: T) => 
   handle: (run: Run, forward: (e: T) => Promise<ToolCallResult>) => ToolCallResult | Promise<ToolCallResult>): Promise<ToolCallResult> {
   const id = e.agentId
   const run = id && runFor(id)
-  if (!run || !id) return next(e)
+  if (!id) return next(e)
+  if (!run) {
+    const reason = ownershipError(id)
+    return reason ? deny(reason) : next(e)
+  }
   let result: ToolCallResult
   try {
     touch(run)
     if (run.agent.workflow) touch(run, await $.clock.now())
-    if (run.prepare) await run.prepare
-    if (runFor(id) !== run || !run.slot || run.agent.cwdError) result = deny('agent confinement metadata is unavailable')
-    else result = await handle(run, args => runFor(id) === run && run.slot ? next(args) : Promise.resolve(deny('agent run ended')))
+    const reason = ownershipError(id, await $.session.id())
+    if (reason) result = deny(reason)
+    else if (runFor(id) !== run || !run.slot || !run.agent.cwdPinned || run.agent.cwdError) result = deny('agent confinement metadata is unavailable')
+    else result = await handle(run, args => {
+      if (runFor(id) !== run || !run.slot) return Promise.resolve(deny('agent run ended'))
+      recordConfinedCall(e.tool_use_id, id, e.tool, args)
+      return next(args)
+    })
   } catch { result = deny('confinement check or tool execution failed') }
   const settled = settle(run, id, e, result)
   if (run.history) {
@@ -50,7 +59,9 @@ async function guard<T extends Event>($: EngineInterface, e: T, next: (e: T) => 
 }
 function failed<T extends Event>(e: T, next: (e: T) => Promise<ToolCallResult>): ToolCallResult | Promise<ToolCallResult> {
   const id = e.agentId, run = id && runFor(id)
-  return run && id ? settle(run, id, e, deny('confinement check failed')) : next(e)
+  if (run && id) return settle(run, id, e, deny('confinement check failed'))
+  const reason = id && ownershipError(id)
+  return reason ? deny(reason) : next(e)
 }
 function file<T extends Event, K extends keyof T>($: EngineInterface, e: T, next: (e: T) => Promise<ToolCallResult>, key: K, pattern?: string) {
   return guard($, e, next, async ({ agent }, forward) => {

@@ -42,12 +42,16 @@ const mount = ($: Engine, surface: 'terminal' | 'desktop' = 'terminal') => $.ui.
 })
 function setup(on: Parameters<typeof harness>[0], opts: Partial<Parameters<typeof harness>[1]> = {}) {
   const spawns: AgentSpawnInput[] = []
+  let cwd = '/repo/current'
+  on('session.cwd', () => ({ value: cwd }))
   const h = harness(on, { status: status(), ...opts, spawn: e => {
     spawns.push(e)
     return opts.spawn ? opts.spawn(e) : { agentId: e.resume?.agentId ?? `a${spawns.length}`, model: e.model ?? 'gpt-6.3-astra' }
   } })
-  return { h, spawns }
+  return { h, spawns, setCwd: (value: string) => { cwd = value } }
 }
+const decisionKey = (side: 'claude' | 'gpt', id: string, finding: string, n = 1) => `${side}:${id}:${n}:${finding}`
+const sendKey = (id: string, n = 1) => `send:${id}:${n}`
 async function launched($: Engine, artifact?: string) {
   const answer = await review($, artifact)
   const match = /^Started review (R[0-9a-f]{6}) as agent (\S+) \(([^)]+)\)\. Its report will arrive as that agent's hand-back\.$/.exec(answer.text)
@@ -209,7 +213,7 @@ test('direct and external-plugin dispatches use their prompt as artifact, and Wo
     })
   } }],
 }, async ($, on) => {
-  const { h, spawns } = setup(on, { child: response, listed: [{ id: 'a1', cwd: '/repo/worktree', type, status: 'running',
+  const { h, spawns, setCwd } = setup(on, { child: response, listed: [{ id: 'a1', cwd: '/repo/worktree', type, status: 'running',
     description: 'direct review', kind: 'local_agent', taskStatus: 'running', label: 'review', startTime: 1790000000000,
     tokenCount: 0, tokenSamples: [], hasRow: true }] })
   on('session.messages', () => ({ value: [] }))
@@ -231,11 +235,24 @@ test('direct and external-plugin dispatches use their prompt as artifact, and Wo
   const direct = Object.values(reviews(h) ?? {}).find(r => r.rounds[0]?.agentId === 'a1')!
   await vote($, direct.id, [rebutted()]); await command($, `findings ${direct.id}`)
   const pane = await mount($)
+  setCwd('/repo/current-pane-cwd')
   await pane.press({ key: `round:${direct.id}:1` })
-  expect(spawns.at(-1)?.cwd).toBe('/repo/worktree')
+  expect(spawns.at(-1)?.cwd).toBe('/repo/current-pane-cwd')
   await step($, 'a3')
   expect(h.children.at(-1)?.input).toContain('direct artifact')
   await pane.unmount()
+})
+
+nativeTest('new review without cwd uses the calling hook directory rather than registered agent or session start', async ($, on) => {
+  const { spawns, setCwd } = setup(on)
+  await start($, '/repo/start')
+  setCwd('/repo/live-main')
+  expect((await tool($, 'review', { artifact: 'main review' })).error).toBe(false)
+  expect(spawns.at(-1)?.cwd).toBe('/repo/live-main')
+  await spawn($, { description: 'parent', cwd: '/repo/parent-original' })
+  setCwd('/repo/parent-current')
+  expect((await tool($, 'review', { artifact: 'nested review', agentId: 'a2' })).error).toBe(false)
+  expect(spawns.at(-1)?.cwd).toBe('/repo/parent-current')
 })
 
 nativeTest('unstructured report shows its reason, prose and no-verdict instruction without persisting raw text', async ($, on) => {
@@ -277,6 +294,17 @@ nativeTest('stopped and failed reports without text settle even after turn.compl
   expect((await report($, 'foreign', 'foreign prose')).text).toBe('foreign prose')
 })
 
+nativeTest('native report settlement does not depend on releasing the agent capacity slot', async ($, on) => {
+  const { h } = setup(on, { status: status({ CLAUDEX_MAX_PARALLEL: '1' }) })
+  await start($)
+  const { id, agent } = await launched($)
+  await report($, agent)
+  expect(reviews(h)?.[id]?.running).toBe(false)
+  expect((await review($)).text).toContain('1 GPT agents already running')
+  await complete($, agent)
+  await launched($)
+})
+
 nativeTest('verdict validates id, round, and findings and opens each unresolved review once on both surfaces', async ($, on) => {
   const { h } = setup(on)
   await start($)
@@ -294,10 +322,10 @@ nativeTest('verdict validates id, round, and findings and opens each unresolved 
   for (const surface of ['terminal', 'desktop'] as const) {
     const pane = await mount($, surface)
     expect(await pane.find({ type: 'Text', text: new RegExp(`review ${first.id}`) })).toBeDefined()
-    expect(await pane.find({ key: 'claude-F1' })).toBeUndefined()
-    expect(await pane.find({ key: 'gpt-F1' })).toBeUndefined()
-    expect(await pane.find({ key: 'claude-F2' })).toBeDefined()
-    expect(await pane.find({ key: 'gpt-F2' })).toBeDefined()
+    expect(await pane.find({ key: decisionKey('claude', first.id, 'F1') })).toBeUndefined()
+    expect(await pane.find({ key: decisionKey('gpt', first.id, 'F1') })).toBeUndefined()
+    expect(await pane.find({ key: decisionKey('claude', first.id, 'F2') })).toBeDefined()
+    expect(await pane.find({ key: decisionKey('gpt', first.id, 'F2') })).toBeDefined()
     await pane.press({ key: 'close' }); await pane.unmount()
   }
   expect(h.closed).toEqual(['claudex-findings', 'claudex-findings'])
@@ -313,19 +341,19 @@ nativeTest('Send decisions combines toggles, survives off/on acknowledgment, and
   const { id, agent } = await launched($); await report($, agent)
   await vote($, id, [unresolved(), unresolved('F2')])
   const pane = await mount($, 'desktop')
-  await pane.press({ key: 'claude-F1' }); await pane.redraw()
-  await pane.press({ key: 'claude-F1' }); await pane.redraw()
+  await pane.press({ key: decisionKey('claude', id, 'F1') }); await pane.redraw()
+  await pane.press({ key: decisionKey('claude', id, 'F1') }); await pane.redraw()
   expect(reviews(h)?.[id]?.rounds[0]?.decisions.F1).toBeUndefined()
-  await pane.press({ key: 'claude-F1' }); await pane.redraw()
-  await pane.press({ key: 'gpt-F2' }); await pane.redraw()
-  const sending = pane.press({ key: 'send' }); await sent.promise
+  await pane.press({ key: decisionKey('claude', id, 'F1') }); await pane.redraw()
+  await pane.press({ key: decisionKey('gpt', id, 'F2') }); await pane.redraw()
+  const sending = pane.press({ key: sendKey(id) }); await sent.promise
   h.opts.status.policy.CLAUDEX = 'off'; await command($, 'status')
   h.opts.status.policy.CLAUDEX = 'on'; await command($, 'status')
-  await pane.press({ key: 'send' })
+  await pane.press({ key: sendKey(id) })
   expect(h.submitted).toEqual([`User arbitration on review ${id} round 1: F1 → Claude is right: keep as is; F2 → GPT is right: apply its fix.`])
   release.resolve(); await sending; await pane.redraw()
   expect(reviews(h)?.[id]?.rounds[0]).toMatchObject({ decisions: {}, sent: ['F1', 'F2'] })
-  expect(await pane.find({ key: 'send' })).toBeUndefined()
+  expect(await pane.find({ key: sendKey(id) })).toBeUndefined()
   await pane.unmount()
 })
 
@@ -358,7 +386,7 @@ nativeTest('Another round gates ask and deny, prevents double launch, links an e
   expect(await pane.find({ key: `round:${id}:1` })).toBeUndefined()
   expect(await pane.find({ key: `round:${id}:2` })).toBeUndefined()
   expect(h.checks.at(-1)?.tool).toBe(reviewTool)
-  expect(spawns[1]).toMatchObject({ description: `review ${id} round 2`, cwd: '/repo/tree' })
+  expect(spawns[1]).toMatchObject({ description: `review ${id} round 2`, cwd: '/repo/current' })
   expect(spawns[1]?.resume).toBeUndefined()
   expect((await vote($, id, [accepted()], 1)).text).toContain('stale round 1; active is 2')
   await step($, 'a2')
@@ -378,22 +406,50 @@ nativeTest('Another round gates ask and deny, prevents double launch, links an e
   await pane.unmount()
 })
 
-nativeTest('session change or off/on during launch cannot bind the old reservation into a new review', async ($, on) => {
-  let held = deferred(), entered = deferred()
-  const { h } = setup(on, { async spawn(e) { entered.resolve(); await held.promise; return { agentId: e.description, model: e.model ?? 'gpt-6.3-astra' } } })
+nativeTest('a session change during launch cannot bind the old reservation into the new session', async ($, on) => {
+  const held = deferred(), entered = deferred()
+  const { h } = setup(on, { async spawn(e) { entered.resolve(); await held.promise; return { agentId: 'old-agent', model: e.model ?? 'gpt-6.3-astra' } } })
   await start($)
-  let pending = review($); await entered.promise
+  const pending = review($); await entered.promise
   h.opts.sessionId = 'session-b'
   await command($, 'status')
   held.resolve(); expect((await pending).error).toBe(true)
   expect(Object.keys(reviews(h) ?? {})).toEqual([])
   expect(h.stored.has('claudex:v2:session-b')).toBe(false)
-  held = deferred(); entered = deferred()
-  pending = review($); await entered.promise
+})
+
+nativeTest('a started reviewer binds and settles exactly once while off; new launches still refuse', async ($, on) => {
+  const held = deferred(), entered = deferred()
+  const { h } = setup(on, { async spawn(e) { entered.resolve(); await held.promise; return { agentId: 'offline-agent', model: e.model ?? 'gpt-6.3-astra' } } })
+  await start($)
+  const pending = review($); await entered.promise
   h.opts.status.policy.CLAUDEX = 'off'; await command($, 'status')
-  h.opts.status.policy.CLAUDEX = 'on'; await command($, 'status')
-  held.resolve(); expect((await pending).error).toBe(true)
-  expect(Object.keys(reviews(h) ?? {})).toEqual([])
+  held.resolve()
+  const result = await pending
+  expect(result.error, result.text).toBe(false)
+  const id = Object.keys(reviews(h) ?? {})[0]!
+  expect(result.text).toContain(`Started review ${id} as agent offline-agent`)
+  expect((await report($, 'offline-agent')).text).toContain(`claudex review ${id} round 1 (agent offline-agent)`)
+  expect((await report($, 'offline-agent', 'another reply')).text).toContain('already recorded')
+  expect(reviews(h)?.[id]).toMatchObject({ running: false, rounds: [{ findings: [finding('F1'), finding('F2')] }] })
+  expect((await review($)).text).toContain('claudex is off')
+})
+
+nativeTest('report settles when activation changes during the session read', async ($, on) => {
+  const entered = deferred(), release = deferred()
+  let hold = false
+  const { h } = setup(on, { readSession: async () => {
+    if (hold) { hold = false; entered.resolve(); await release.promise }
+  } })
+  await start($)
+  const { id, agent } = await launched($)
+  hold = true
+  const reporting = report($, agent); await entered.promise
+  h.opts.status.policy.CLAUDEX = 'off'; await command($, 'status')
+  release.resolve()
+  expect((await reporting).text).toContain(`claudex review ${id} round 1`)
+  expect(reviews(h)?.[id]?.rounds[0]?.findings).toHaveLength(2)
+  expect((await report($, agent, 'repeat')).text).toContain('already recorded')
 })
 
 nativeTest('an unseen session change during spawn never publishes the old round under the new session', async ($, on) => {
@@ -412,7 +468,7 @@ nativeTest('an unseen session change during spawn never publishes the old round 
   expect(reviews(h)).toEqual({})
 })
 
-nativeTest('Another round delayed across off/on rolls back its reservation once', async ($, on) => {
+nativeTest('Another round delayed across off/on retains its reservation and announces once', async ($, on) => {
   const entered = deferred(), release = deferred()
   let n = 0
   const { h, spawns } = setup(on, { async spawn(e) {
@@ -429,8 +485,107 @@ nativeTest('Another round delayed across off/on rolls back its reservation once'
   await pane.press({ key: `round:${id}:1` })
   expect(spawns).toHaveLength(2)
   release.resolve(); await pending
-  expect(reviews(h)?.[id]).toMatchObject({ running: false, active_round: 1, rounds: [{ agentId: agent }] })
-  expect(h.appended).toEqual([])
+  expect(reviews(h)?.[id]).toMatchObject({ running: true, active_round: 2, rounds: [{ agentId: agent }, { agentId: 'a2' }] })
+  expect(h.appended).toHaveLength(1)
+  expect(h.appended[0]).toContain(`review ${id} round 2 (agent a2)`)
+  await pane.unmount()
+})
+
+nativeTest('verdicts and arbitration acknowledgments made during a pending spawn survive binding', async ($, on) => {
+  const entered = deferred(), release = deferred(), sent = deferred(), delivered = deferred()
+  let n = 0
+  const { h } = setup(on, { async spawn(e) {
+    const id = `a${++n}`
+    if (n === 2) { entered.resolve(); await release.promise }
+    return { agentId: id, model: e.model ?? 'gpt-6.3-astra' }
+  }, async submit(text) { sent.resolve(); await delivered.promise; return { text } } })
+  await start($)
+  const { id, agent } = await launched($); await report($, agent); await vote($, id, [rebutted(), unresolved('F2')])
+  const pane = await mount($)
+  await pane.press({ key: decisionKey('gpt', id, 'F2') }); await pane.redraw()
+  const sending = pane.press({ key: sendKey(id) }); await sent.promise
+  const pending = pane.press({ key: `round:${id}:1` }); await entered.promise
+  await vote($, id, [rebutted('F1', 'new counter evidence')])
+  delivered.resolve(); await sending
+  expect(reviews(h)?.[id]?.rounds[0]?.sent).toEqual(['F2'])
+  release.resolve(); await pending
+  expect(reviews(h)?.[id]).toMatchObject({ active_round: 2, rounds: [
+    { verdicts: { F1: { stance: 'rebutted', note: 'new counter evidence' } }, decisions: {}, sent: ['F2'] }, { agentId: 'a2' },
+  ] })
+  await pane.unmount()
+})
+
+nativeTest('hot reload restores pending links and arbitration from state, and never sends a missing brief to a model', async ($, on) => {
+  const { h } = setup(on, { child: response })
+  on('session.messages', () => ({ value: [{ role: 'user', content: [{ type: 'text', text: 'placeholder only' }] }] }))
+  on('tool.list', () => ({ value: [] }))
+  await start($)
+  const prior = await launched($); await report($, prior.agent); await complete($, prior.agent)
+  await vote($, prior.id, [unresolved(), unresolved('F2')])
+  const pane = await mount($)
+  await pane.press({ key: decisionKey('gpt', prior.id, 'F1') }); await pane.redraw()
+  await pane.press({ key: sendKey(prior.id) }); await pane.redraw()
+  await pane.press({ key: decisionKey('claude', prior.id, 'F2') }); await pane.unmount()
+  const linked = await launched($), lost = await launched($)
+  h.stored.delete(storeKey)
+  await start($)
+  expect(reviews(h)?.[prior.id]?.rounds[0]).toMatchObject({ decisions: { F2: 'claude' }, sent: ['F1'] })
+  expect(reviews(h)?.[linked.id]).toMatchObject({ running: true, rounds: [{ agentId: linked.agent }] })
+  expect((await report($, linked.agent)).text).toContain(`claudex review ${linked.id} round 1 (agent ${linked.agent})`)
+  expect(reviews(h)?.[linked.id]?.rounds[0]?.findings).toHaveLength(2)
+  const event = { agentId: lost.agent, turnId: 'lost-brief', index: 0, model: 'gpt-6.3-astra', messageCount: 1 }
+  const chunks: string[] = []
+  for await (const chunk of $.turn.step(event)) if (chunk.kind === 'text') chunks.push(chunk.text)
+  expect(chunks).toContain('claudex: review brief was lost in a reload')
+  let handback = ''
+  for await (const chunk of $.turn.step({ ...event, index: 1 })) if (chunk.kind === 'input') handback += chunk.json
+  expect(h.children).toHaveLength(0)
+  expect((await report($, lost.agent, JSON.parse(handback).message)).text).toContain('review brief was lost in a reload')
+  expect(reviews(h)?.[lost.id]).toMatchObject({ running: false, rounds: [{ findings: null, findings_error: 'review brief was lost in a reload' }] })
+})
+
+nativeTest('the first restored reviewer step fails locally even before registry publication and review restore finish', async ($, on) => {
+  const entered = deferred(), release = deferred()
+  let hold = false
+  const { h } = setup(on, { child: response, writeState: async key => {
+    if (hold && key === 'claudex:registry') { hold = false; entered.resolve(); await release.promise }
+  } })
+  on('session.messages', () => ({ value: [{ role: 'user', content: [{ type: 'text', text: 'placeholder only' }] }] }))
+  on('tool.list', () => ({ value: [] }))
+  await start($)
+  const { agent } = await launched($)
+  hold = true
+  const reloading = start($); await entered.promise
+  const chunks: string[] = []
+  for await (const c of $.turn.step({ agentId: agent, turnId: 'early-reload', index: 0, model: 'gpt-6.3-astra', messageCount: 1 })) {
+    if (c.kind === 'text') chunks.push(c.text)
+  }
+  release.resolve(); await reloading
+  expect(chunks).toContain('claudex: review brief was lost in a reload')
+  expect(h.children).toHaveLength(0)
+})
+
+nativeTest('changing selected review rejects stale arbitration and Send presses', async ($, on) => {
+  const entered = deferred(), release = deferred()
+  let hold = false
+  const { h } = setup(on, { writeState: async key => {
+    if (hold && key === 'claudex:reviews') { hold = false; entered.resolve(); await release.promise }
+  } })
+  await start($)
+  const a = await launched($); await report($, a.agent); await complete($, a.agent); await vote($, a.id, [unresolved(), unresolved('F2')])
+  const b = await launched($); await report($, b.agent); await complete($, b.agent); await vote($, b.id, [unresolved()])
+  await command($, `findings ${a.id}`)
+  const pane = await mount($)
+  await pane.press({ key: decisionKey('gpt', a.id, 'F1') }); await pane.redraw()
+  hold = true
+  const select = command($, `findings ${b.id}`); await entered.promise
+  const stale = [pane.press({ key: decisionKey('claude', a.id, 'F2') }), pane.press({ key: sendKey(a.id) })]
+  await h.clock.settle()
+  release.resolve(); await Promise.all([select, ...stale]); await pane.redraw()
+  expect(h.submitted).toEqual([])
+  expect(reviews(h)?.[a.id]?.rounds[0]?.decisions).toEqual({ F1: 'gpt' })
+  expect(await pane.find({ key: decisionKey('gpt', b.id, 'F1') })).toBeDefined()
+  expect(await pane.find({ key: sendKey(a.id) })).toBeUndefined()
   await pane.unmount()
 })
 
@@ -453,16 +608,20 @@ nativeTest('restart restores five newest reviews, prunes v1 and expired sessions
   h.stored.set('claudex:v1:legacy', { v: 1 })
   h.stored.set('claudex:v2:expired', { v: 2, updatedAt: now - 8 * 86400000, reviews: [] })
   h.stored.set('claudex:v2:recent', { v: 2, updatedAt: now - 100, reviews: [] })
+  h.stored.set('claudex:v2:clock-ahead', { v: 2, updatedAt: now + 100, reviews: [] })
+  h.stored.set('claudex:v2:unknown-age', { v: 2, reviews: [] })
   h.stored.set('unrelated', true)
   await start($)
   const ids: string[] = []
   for (let i = 0; i < 7; i++) {
     const { id, agent } = await launched($); ids.push(id)
-    await report($, agent); await vote($, id, [rebutted()])
+    await report($, agent); await complete($, agent); await vote($, id, [rebutted()])
   }
   expect(h.stored.has('claudex:v1:legacy')).toBe(false)
   expect(h.stored.has('claudex:v2:expired')).toBe(false)
   expect(h.stored.has('claudex:v2:recent')).toBe(true)
+  expect(h.stored.has('claudex:v2:clock-ahead')).toBe(true)
+  expect(h.stored.has('claudex:v2:unknown-age')).toBe(true)
   expect(h.stored.has('unrelated')).toBe(true)
   const json = JSON.stringify(h.stored.get(storeKey))
   expect(json).toContain('Evidence F1')
@@ -486,6 +645,63 @@ nativeTest('restart restores five newest reviews, prunes v1 and expired sessions
   expect(input).toContain('Evidence F1')
   expect(input).toContain('F1 (rebutted): counter evidence')
   expect(h.submitted).toEqual([])
+  await pane.unmount()
+})
+
+nativeTest('newest round above 768 KiB warns once without losing its live findings or verdicts', async ($, on) => {
+  const { h } = setup(on)
+  await start($)
+  const prior = await launched($); await report($, prior.agent); await complete($, prior.agent)
+  const { id, agent } = await launched($)
+  const many = Array.from({ length: 50 }, (_, i) => ({ ...finding(`F${i + 1}`), evidence: '💡'.repeat(1200) }))
+  await report($, agent, '```claudex-findings\n' + JSON.stringify(many) + '\n```')
+  expect(reviews(h)?.[id]?.rounds[0]?.findings).toHaveLength(50)
+  // JSON expansion of validated notes and UTF-8 evidence can exceed the session cap together.
+  const notes = many.map(f => accepted(f.id, 'a' + '\u0001'.repeat(1999)))
+  for (let i = 0; i < 2; i++) expect((await vote($, id, notes)).error).toBe(false)
+  expect(reviews(h)?.[id]?.rounds[0]?.verdicts.F1?.note).toBe(notes[0]?.note)
+  expect(h.toasts.filter(t => t.includes('exceeds 768 KiB'))).toHaveLength(1)
+  const raw = JSON.stringify(h.stored.get(storeKey))
+  expect(new TextEncoder().encode(raw).length <= 768 * 1024).toBe(true)
+  expect(raw).toContain(prior.id)
+  await vote($, id, many.map(f => accepted(f.id, 'resolved')))
+  expect(JSON.stringify(h.stored.get(storeKey))).toContain(id)
+})
+
+nativeTest('private memory keeps only the five newest reviews plus running ones', async ($, on) => {
+  const { h } = setup(on, { child: response })
+  on('session.messages', () => ({ value: [] }))
+  on('tool.list', () => ({ value: [] }))
+  await start($)
+  const old = await launched($, 'discard the old artifact'); await report($, old.agent); await complete($, old.agent)
+  await vote($, old.id, [rebutted()])
+  const oldRaw = await launched($, 'discard the old raw profile'); await report($, oldRaw.agent, 'old report prose'); await complete($, oldRaw.agent)
+  const running = await launched($, 'retain the running artifact')
+  let recent: { id: string; agent: string } | undefined
+  for (let i = 0; i < 5; i++) {
+    recent = await launched($, `recent artifact ${i}`)
+    await report($, recent.agent, `recent report ${i}`); await complete($, recent.agent)
+  }
+  await command($, `findings ${oldRaw.id}`)
+  const pane = await mount($)
+  expect(await pane.find({ type: 'Markdown', text: /old report prose/ })).toBeUndefined()
+  await command($, `findings ${recent!.id}`); await pane.redraw()
+  expect(await pane.find({ type: 'Markdown', text: /recent report 4/ })).toBeDefined()
+  await step($, running.agent)
+  expect(h.children.at(-1)?.input).toContain('retain the running artifact')
+  await report($, running.agent, 'late raw from the old running review'); await complete($, running.agent)
+  await command($, `findings ${running.id}`); await pane.redraw()
+  expect(await pane.find({ type: 'Markdown', text: /late raw from the old running review/ })).toBeUndefined()
+  await command($, `findings ${old.id}`); await pane.redraw()
+  await pane.press({ key: `round:${old.id}:1` })
+  await step($, 'a9')
+  expect(h.children.at(-1)?.input).not.toContain('discard the old artifact')
+  expect(h.children.at(-1)?.input).toContain('original artifact is no longer available')
+  expect((await spawn($, { subagentType: type, resume: { agentId: old.agent } })).deny).toBeUndefined()
+  const before = h.children.length
+  await step($, old.agent)
+  expect(h.children).toHaveLength(before + 1)
+  expect(h.children.at(-1)?.input).not.toContain('discard the old artifact')
   await pane.unmount()
 })
 

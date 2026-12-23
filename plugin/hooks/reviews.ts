@@ -2,7 +2,9 @@ import type { ClaudexDecision, ClaudexFinding, ClaudexReview, ClaudexRound, Clau
 
 export const REVIEW_ID = /^R[0-9a-f]{6}$/
 export const WEEK_MS = 7 * 24 * 60 * 60_000
-const LIMIT = 256 * 1024
+const FINDINGS_LIMIT = 256 * 1024
+const STORE_LIMIT = 768 * 1024
+export const BRIEF_LOST = 'review brief was lost in a reload'
 const bytes = (value: unknown): number => new TextEncoder().encode(JSON.stringify(value)).length
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value)
   ? value as Record<string, unknown> : {}
@@ -45,7 +47,7 @@ function findingArray(value: unknown): Found {
     findings.push({ id, severity, title, mechanism, evidence, fix, unverified })
   }
   // Match the compact findings file, including its trailing newline.
-  return bytes(findings) + 1 <= LIMIT ? { findings, findings_error: null } : { findings: null, findings_error: 'findings exceed 256 KiB' }
+  return bytes(findings) + 1 <= FINDINGS_LIMIT ? { findings, findings_error: null } : { findings: null, findings_error: 'findings exceed 256 KiB' }
 }
 export function parseFindings(text: string): Found {
   let start = -1, end = -1
@@ -69,10 +71,10 @@ export function addRound(review: ClaudexReview, agentId: string): ClaudexReview 
 }
 const updateRound = (review: ClaudexReview, round: ClaudexRound): ClaudexReview =>
   ({ ...review, rounds: review.rounds.map(item => item.round === round.round ? round : item) })
-export function settleRound(review: ClaudexReview, agentId: string, status: 'completed' | 'stopped' | 'failed', text: string): ClaudexReview {
+export function settleRound(review: ClaudexReview, agentId: string, status: 'completed' | 'stopped' | 'failed', text: string, failure?: string): ClaudexReview {
   const round = review.rounds.find(item => item.agentId === agentId)
   if (!round || round.settled) return review
-  const found = status === 'completed' ? parseFindings(text) : { findings: null,
+  const found = failure ? { findings: null, findings_error: failure } : status === 'completed' ? parseFindings(text) : { findings: null,
     findings_error: `agent ${status} before ${text.trim() ? 'completing the review' : 'producing a report'}` }
   return updateRound({ ...review, running: round.round !== review.active_round && review.running }, { ...round, ...found, settled: true })
 }
@@ -85,7 +87,11 @@ export function recordVerdicts(review: ClaudexReview | undefined, id: string, n:
   if (!round?.findings) return { error: `review ${id} has no structured findings` }
   for (const vote of votes) if (!round.findings.some(f => f.id === vote.id)) return { error: `unknown finding ${vote.id}` }
   const verdicts = { ...round.verdicts, ...Object.fromEntries(votes.map(({ id, stance, note }) => [id, { stance, note }])) }
-  return { review: updateRound(review, { ...round, verdicts }), unanswered: round.findings.filter(f => !verdicts[f.id]).map(f => f.id),
+  const decisions = { ...round.decisions }
+  for (const id of Object.keys(decisions)) {
+    if (round.verdicts[id]?.stance !== verdicts[id]?.stance || round.verdicts[id]?.note !== verdicts[id]?.note) delete decisions[id]
+  }
+  return { review: updateRound(review, { ...round, verdicts, decisions }), unanswered: round.findings.filter(f => !verdicts[f.id]).map(f => f.id),
     unresolved: Object.values(verdicts).filter(vote => vote.stance === 'unresolved').length }
 }
 export function toggleDecision(review: ClaudexReview, finding: string, side: ClaudexDecision): ClaudexReview {
@@ -132,13 +138,15 @@ type StoredRound = Pick<ClaudexRound, 'round' | 'agentId' | 'findings' | 'verdic
 type StoredReview = Pick<ClaudexReview, 'id' | 'cwd' | 'model' | 'createdAt'> & { rounds: StoredRound[] }
 type Snapshot = { v: 2; updatedAt: number; reviews: StoredReview[] }
 export function expiredSnapshot(value: unknown, now: number): boolean {
-  const { v, updatedAt } = object(value)
-  return v !== 2 || typeof updatedAt !== 'number' || !Number.isFinite(updatedAt) || updatedAt < now - WEEK_MS || updatedAt > now
+  const { updatedAt } = object(value)
+  return typeof updatedAt === 'number' && Number.isFinite(updatedAt) && updatedAt < now - WEEK_MS
 }
-export function snapshotReviews(reviews: readonly ClaudexReview[], now: number): Snapshot {
+export const newestReviews = (reviews: readonly ClaudexReview[]): ClaudexReview[] =>
+  [...reviews].sort((a, b) => a.createdAt - b.createdAt).slice(-5)
+export function buildSnapshot(reviews: readonly ClaudexReview[], now: number): { value: Snapshot; oversized?: { id: string; round: number } } {
   const value: Snapshot = { v: 2, updatedAt: now, reviews: [] }
-  const newest = reviews.filter(r => r.rounds.some(round => round.settled))
-    .sort((a, b) => a.createdAt - b.createdAt).slice(-5).reverse()
+  let oversized: { id: string; round: number } | undefined
+  const newest = newestReviews(reviews.filter(r => r.rounds.some(round => round.settled))).reverse()
   for (const review of newest) {
     const { id, cwd, model, createdAt } = review
     const saved: StoredReview = { id, cwd, model, createdAt, rounds: [] }
@@ -146,15 +154,21 @@ export function snapshotReviews(reviews: readonly ClaudexReview[], now: number):
     for (const { round, agentId, findings, verdicts, settled } of [...review.rounds].reverse()) {
       if (!settled) continue
       saved.rounds.unshift({ round, agentId, findings, verdicts })
-      if (bytes(value) > LIMIT) { saved.rounds.shift(); break }
+      if (bytes(value) > STORE_LIMIT) {
+        if (!oversized && saved.rounds.length === 1 && bytes({ ...value, reviews: [saved] }) > STORE_LIMIT) oversized = { id, round }
+        saved.rounds.shift()
+        break
+      }
     }
     if (!saved.rounds.length) value.reviews.shift()
   }
-  return value
+  return { value, oversized }
 }
+export const snapshotReviews = (reviews: readonly ClaudexReview[], now: number): Snapshot => buildSnapshot(reviews, now).value
 export function restoreReviews(value: unknown, now: number): ClaudexReview[] {
   const raw = object(value)
-  if (expiredSnapshot(value, now) || !Array.isArray(raw.reviews) || bytes(value) > LIMIT) return []
+  if (raw.v !== 2 || typeof raw.updatedAt !== 'number' || !Number.isFinite(raw.updatedAt) || expiredSnapshot(value, now) ||
+      !Array.isArray(raw.reviews) || bytes(value) > STORE_LIMIT) return []
   const reviews: ClaudexReview[] = [], ids = new Set<string>(), agents = new Set<string>()
   for (const entry of raw.reviews.slice(-5)) {
     const { id, cwd, model, createdAt, rounds } = object(entry)

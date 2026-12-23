@@ -1,8 +1,8 @@
 {
   "name": "claudex-local",
   "owner": { "name": "parka5040" },
-  "description": "Local marketplace for the claudex plugin (this repository).",
+  "description": "Local marketplace for claudex.",
   "plugins": [
-    { "name": "claudex", "source": "./plugin", "description": "Opt-in GPT worker and adversary layer for Claude Code." }
+    { "name": "claudex", "source": "./plugin", "description": "Native GPT subagents and adversarial review using Sign in with ChatGPT." }
   ]
 }

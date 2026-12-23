@@ -13,7 +13,7 @@ export type ClaudexStatus = {
 export type ClaudexAgent = {
   tier: Tier; cwd: string; mode: Mode; model: CatalogModel; label: string; effort: string
   workflow: boolean; started: number; lastActive: number; state: 'running' | 'waiting' | 'idle' | 'done'
-  prompt: string | null; final: string | null; cwdError?: string
+  prompt: string | null; final: string | null; cwdError?: string; cwdPinned?: boolean; expectedCwd?: string; family?: Family
 }
 export type Registry = { session: string; labels: string[]; entries: Record<string, ClaudexAgent> }
 

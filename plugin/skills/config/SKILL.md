@@ -1,15 +1,13 @@
 ---
 name: config
-description: Show or change claudex settings
+description: Show or change claudex policy
 argument-hint: "[KEY VALUE]"
 disable-model-invocation: true
 ---
 
 Arguments: `$ARGUMENTS`.
 
-- No arguments: run `claudex-worker config` and show the result as a table, with a one-line meaning for each key (see the policy tables in the claudex:delegating-to-gpt skill).
-- `KEY VALUE`: run `claudex-worker set KEY VALUE` and show the line it prints. If it exits non-zero, show its message; the valid values are in `claudex-worker config` and the skill.
+- With no arguments, show the effective policy from `claudex config` and explain each key in one line.
+- With `KEY VALUE`, run `claudex set KEY VALUE`, passing the key and value as separate arguments, and show the result or diagnostic. The change is written to the policy file. Environment settings still win.
 
-The default tier list is `luna,terra,sol,astra`, the default worker is `sol`, and the default adversary model is `gpt-astra@xhigh`. Settings in the file apply to new sessions. For this session, what the user says in conversation already takes precedence.
-
-This skill is the fallback while Claude Mods is early access. When the claudex mod is loaded, `/claudex config [KEY VALUE]` does the same without a model turn.
+`/claudex config [KEY VALUE]` is the command version with no model turn; it also shows where each value came from. Respect any instructions the user gave in this conversation when deciding whether to use GPT.

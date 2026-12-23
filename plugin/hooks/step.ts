@@ -1,5 +1,5 @@
 import type { EngineInterface, On, TurnStepChunk, TurnStepInput, TurnStepResult, TurnStepToolUse, TurnUsage } from 'claude-code'
-import { labelAssigned, runFor, setFinal, systemPrompt, tierOf, toolsFor, touch, waitForSpawn } from './agents.ts'
+import { initializeDirectory, labelAssigned, ownershipError, runFor, setFinal, systemPrompt, tierOf, toolsFor, touch, waitForSpawn } from './agents.ts'
 import type { Run } from './agents.ts'
 import { assertNewCall, recordGptCall } from './approve.ts'
 import { firstLine, requestArgv } from './cli.ts'
@@ -67,22 +67,38 @@ const message = (error: unknown) => error instanceof Error ? error.message : 're
 // Another agent's own failure is not ours to answer; a claudex step, even one whose owner is lost, must stay local.
 export const failsLocally = (owned: boolean, model: string, assigned = labelAssigned): boolean => owned || assigned(model)
 
+// Agents the host lists under another type. Their later steps cost nothing here.
+const foreign = new Set<string>()
+function rememberForeign(id: string): void {
+  foreign.add(id)
+  if (foreign.size > 1000) foreign.delete(foreign.values().next().value!)
+}
+async function previousOwnership($: EngineInterface, id: string): Promise<string | undefined> {
+  try { return ownershipError(id, await $.session.id()) }
+  catch { return ownershipError(id) }
+}
+
 export function registerSteps(on: On): void {
   on('turn.step', async function* ($, e, next) {
     if (!e.agentId) return yield* next(e)
     const id = e.agentId
     let run = runFor(id)
     if (!run) {
-      if (!e.model.startsWith('gpt-')) return yield* next(e)
-      await waitForSpawn($, id, next.signal)
+      if (foreign.has(id)) return yield* next(e)
+      // Only a GPT label can belong to a spawn still in flight; never hold up another agent for one.
+      if (e.model.startsWith('gpt-')) await waitForSpawn($, id, next.signal)
+      const known = await previousOwnership($, id)
+      if (known) return yield* localError(e, known)
       run = runFor(id)
       if (!run) {
-        if (next.signal.aborted && labelAssigned(e.model)) return yield* localError(e, 'request cancelled', undefined, 0, '', true)
         const info = await $.agent.list().then(list => list.find(agent => agent.id === id), () => undefined)
+        const known = ownershipError(id)
+        if (known) return yield* localError(e, known)
         run = runFor(id)
         if (!run) {
-          if ((info && !tierOf(info.type)) || !labelAssigned(e.model)) return yield* next(e)
-          return yield* localError(e, 'agent ownership metadata is unavailable; spawn a new agent')
+          if (info && !tierOf(info.type)) rememberForeign(id)
+          if (info ? !tierOf(info.type) : !labelAssigned(e.model)) return yield* next(e)
+          return yield* localError(e, next.signal.aborted ? 'request cancelled' : 'agent ownership metadata is unavailable; spawn a new agent')
         }
       }
     }
@@ -99,10 +115,9 @@ export function registerSteps(on: On): void {
     }
     try {
       check()
-      if (owned.prepare) await owned.prepare
+      const known = await previousOwnership($, id)
+      if (known) return yield* localError(e, known)
       check()
-      if (owned.agent.cwdError) throw new Error(owned.agent.cwdError)
-      if (owned.agent.workflow && !owned.history) throw new Error('Workflow conversation history is unavailable; start a new Workflow agent')
       if (!owned.slot) throw new Error('agent is not running; resume or spawn a new agent')
       if (owned.turnId && owned.turnId !== e.turnId) throw new Error('agent turn changed without a resume')
       if (owned.child) throw new Error('another step is already running for this agent')
@@ -111,6 +126,15 @@ export function registerSteps(on: On): void {
       touch(owned)
       touch(owned, await $.clock.now())
       check()
+      // A refused directory may still hand its error back without opening any tools or files.
+      if (!owned.agent.cwdError) {
+        try { await initializeDirectory($, owned, check) }
+        catch (error) {
+          check()
+          owned.agent.cwdError = message(error)
+          throw error
+        }
+      }
       if (owned.agent.final !== null) {
         const input = { message: owned.agent.final }, handback = `toolu_claudex_${crypto.randomUUID()}`
         const usage = emptyUsage(owned.agent.label)
@@ -121,26 +145,38 @@ export function registerSteps(on: On): void {
         yield { kind: 'stop', stopReason: 'tool_use', usage }
         return result(e, '', 'tool_use', usage, [{ name: 'SubagentHandback', input }])
       }
+      if (owned.agent.cwdError) throw new Error(owned.agent.cwdError)
+      if (owned.agent.workflow && !owned.history) throw new Error('Workflow conversation history is unavailable; start a new Workflow agent')
       const messages = owned.history ? historyMessages(owned.history) : await $.session.messages({ as: 'api', agentId: id })
       if (!Array.isArray(messages)) throw new Error('could not read the agent transcript')
       const tools = (await $.tool.list()).map(tool => tool.name)
       check()
       const { body, advertised } = buildRequest(owned, messages, tools, id)
-      const child = $.process.spawn({ argv: requestArgv($.plugin.root, owned.agent.tier), input: JSON.stringify(body) })
+      const child = $.process.spawn({ argv: requestArgv($.plugin.root, owned.family), input: JSON.stringify(body) })
       const exitResult = child.result
       void exitResult.catch(() => {})
       const reducer = createReducer(), blocks = new Map<number, Block>(), liveIndexes = new Map<number, number>()
       // Drain both pipes even after a reducer error: non-zero exits own the diagnostic.
-      let buffer = '', stderr = '', malformed: unknown
+      const fragments: string[] = []
+      let lineLength = 0, stderr = '', malformed: unknown
+      const maxLine = 16 * 1024 * 1024
       for await (const piece of child) {
         check()
         if (piece.stream === 'stderr') { stderr += piece.text.slice(0, Math.max(0, 1024 - stderr.length)); continue }
         if (malformed) continue
-        buffer += piece.text
-        let start = 0, end: number
-        while ((end = buffer.indexOf('\n', start)) !== -1) {
+        let start = 0
+        while (start < piece.text.length) {
+          const end = piece.text.indexOf('\n', start)
+          const length = (end === -1 ? piece.text.length : end) - start
+          lineLength += length
+          if (lineLength > maxLine) { malformed = new Error('response event exceeds 16 MiB'); break }
+          const segment = piece.text.slice(start, start + length)
+          if (end === -1) { fragments.push(segment); break }
+          let line = segment
+          if (fragments.length) { fragments.push(segment); line = fragments.join('') }
+          fragments.length = lineLength = 0
           try {
-            for (const chunk of reduce(buffer.slice(start, end), reducer)) {
+            for (const chunk of reduce(line, reducer)) {
               if (chunk.kind !== 'text' && chunk.kind !== 'thinking') continue
               // Buffered calls do not open an engine block. Allocate its indexes
               // only for live chunks now, and for accepted calls after exit.
@@ -158,8 +194,7 @@ export function registerSteps(on: On): void {
           } catch (error) { malformed = error; break }
           start = end + 1
         }
-        buffer = malformed ? '' : buffer.slice(start)
-        if (buffer.length > 16 * 1024 * 1024) { malformed = new Error('response event exceeds 16 MiB'); buffer = '' }
+        if (malformed) fragments.length = 0
       }
       const exit = await exitResult
       if (next.signal.aborted || exit.signal) return yield* localError(e, 'request cancelled', owned, highest + 1, streamed.join(''), true)
@@ -167,7 +202,7 @@ export function registerSteps(on: On): void {
       check()
       if (exit.code !== 0) throw new Error(firstLine(stderr) || `request exited ${exit.code}`)
       if (malformed) throw malformed
-      if (buffer.length || !reducer.done || !reducer.stopReason) throw new Error('incomplete response stream')
+      if (lineLength || !reducer.done || !reducer.stopReason) throw new Error('incomplete response stream')
       const { stopReason, answer, toolUses } = reducer
       reserved = reserveTools(reducer, advertised, owned)
       if (owned.history) {
@@ -196,8 +231,11 @@ export function registerSteps(on: On): void {
       for (const id of reserved) announced.delete(id)
     }
   }).catch(async function* ($, e, next) {
-    const run = e.agentId ? runFor(e.agentId) : undefined
-    if (!e.agentId || !failsLocally(!!run, e.model)) return yield* next(e)
+    if (!e.agentId || next.called) return yield* next(e)
+    const run = runFor(e.agentId)
+    const known = ownershipError(e.agentId)
+    if (known) return yield* localError(e, known)
+    if (!failsLocally(!!run, e.model)) return yield* next(e)
     const reason = next.signal.aborted ? 'request cancelled' : next.error?.message ||
       (next.error?.kind === 'timeout' ? 'request hook timed out' : 'request hook failed')
     return yield* localError(e, reason, run, 0, '', next.signal.aborted)

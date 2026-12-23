@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface, On } from 'claude-code'
 import { insideCwd, registerConfinement } from '../hooks/confine.ts'
-import { harness, spawn, start, status, stub } from './harness.ts'
+import { coreHarness as harness, spawn, start, status, stub } from './harness.ts'
 
 type E = { tool: string; agentId?: string; tool_use_id: string; [key: string]: unknown }
 type Handler = ($: EngineInterface, e: E, next: (e: E) => Promise<unknown>) => Promise<unknown>
@@ -34,6 +34,15 @@ test('all six tools pass main and unregistered agents without touching engine ca
   }
 })
 
+async function pin($: import('claude-code/testing').Engine, agentId = 'a') {
+  const stream = $.turn.step({ agentId, turnId: 'test', index: 0, model: 'haiku', messageCount: 1 })
+  for await (const _ of stream) { /* Directory is pinned before the stubbed request. */ }
+}
+const installStep = (on: On) => {
+  on('session.messages', () => ({ value: [] }))
+  on('tool.list', () => ({ value: [] }))
+}
+
 test('all file tools resolve after lexical checks, anchor relative paths, and fail closed on resolver denial or error', async ($, on) => {
   let rc = 0
   const h = harness(on, { status: status(), route: ({ argv }) => {
@@ -44,7 +53,10 @@ test('all file tools resolve after lexical checks, anchor relative paths, and fa
   } })
   const forwarded: Record<string, unknown>[] = []
   on('tool.call', ($, e) => { forwarded.push(e); return { result: 'ok' } as never })
+  installStep(on)
   await start($); await spawn($, { cwd: '/repo/worker' })
+  expect((await $.tool.call(call('Read', { file_path: 'a' }))).deny).toContain('metadata')
+  await pin($)
   for (const tool of ['Read', 'Write', 'Edit', 'Glob', 'Grep']) {
     const name = ['Glob', 'Grep'].includes(tool) ? 'path' : 'file_path'
     const other = tool === 'Glob' || tool === 'Grep' ? { pattern: '*' } : tool === 'Write' ? { content: 'text' } :
@@ -71,7 +83,8 @@ test('Bash checks original input first, preserves fields, confines execution and
   const h = harness(on, { status: status(), check: { decision: 'deny', reason: 'blocked original' } })
   const forwarded: Record<string, unknown>[] = []
   on('tool.call', ($, e) => { forwarded.push(e); return { result: 'ok' } as never })
-  await start($); await spawn($)
+  installStep(on)
+  await start($); await spawn($); await pin($)
   const input = { command: 'pwd', description: 'Print cwd', timeout: 5000 }
   expect(await $.tool.call(call('Bash', input))).toEqual({ deny: 'blocked original' })
   expect(h.checks).toContainEqual({ tool: 'Bash', input })
@@ -80,8 +93,19 @@ test('Bash checks original input first, preserves fields, confines execution and
   expect(forwarded.at(-1)).toMatchObject({ description: 'Print cwd', timeout: 5000,
     command: expect.stringContaining(`'/repo' --path "$PATH" -c 'pwd'`) })
   expect(await $.tool.call(call('Bash', { ...input, run_in_background: true }))).toMatchObject({ deny: expect.stringContaining('background') })
-  await spawn($, { subagentType: 'claudex:gpt-adversary', description: 'read-only' })
+  await spawn($, { subagentType: 'claudex:gpt-adversary', description: 'read-only' }); await pin($, 'read-only')
   for (const [tool, args] of [['Bash', input], ['Edit', { file_path: 'a', old_string: 'old', new_string: 'new' }], ['Write', { file_path: 'a', content: 'text' }]] as const) {
     expect(await $.tool.call(call(tool, args, 'read-only'))).toMatchObject({ deny: expect.stringContaining('read-only') })
   }
+})
+
+test('a tool from a previous conversation never forwards through an old confinement record', async ($, on) => {
+  const h = harness(on, { status: status() })
+  let forwarded = 0
+  on('tool.call', { tool: 'Read' }, () => { ++forwarded; return { result: {} } as never })
+  installStep(on)
+  await start($); await spawn($); await pin($)
+  h.opts.sessionId = 'session-b'
+  expect((await $.tool.call(call('Read', { file_path: 'a' }))).deny).toContain('started in an earlier conversation')
+  expect(forwarded).toBe(0)
 })

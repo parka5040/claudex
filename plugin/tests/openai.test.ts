@@ -254,9 +254,7 @@ test('buffers parallel call arguments until each call completes and uses final a
     { id: 'c', name: 'List', input: { p: 3 } }])
   expect(retainedKey(r)).toBe('b')
   expect(r.stopReason).toBe('tool_use')
-  expect(feed(createReducer(), done(0, call('empty', 'List', '')))).toEqual([
-    { kind: 'tool', index: 0, id: 'empty', name: 'List' }, { kind: 'input', index: 0, json: '{}' },
-  ])
+  expect(() => feed(createReducer(), done(0, call('empty', 'List', '')))).toThrow(/arguments/i)
 })
 
 test('fails closed on duplicate call ids, foreign namespaces, and invalid tool JSON', () => {
@@ -276,7 +274,7 @@ test('fails closed on duplicate call ids, foreign namespaces, and invalid tool J
   const s = createReducer()
   feed(s, add(0, call('a')))
   feed(s, delta('function_call_arguments', 0, '['))
-  expect(() => feed(s, done(0, call('a')))).toThrow(/arguments/i)
+  expect(() => feed(s, done(0, { type: 'function_call', call_id: 'a', name: 'Read' }))).toThrow(/arguments/i)
 })
 
 test('maps supported incomplete terminal reasons without tools and rejects other or repeated terminals', () => {
@@ -338,4 +336,16 @@ test('accumulates 30 MB of text from 100,000 events without duplicating deltas',
   feed(r, complete())
   expect(r.answer.length).toBe(30_000_000)
   expect(r.answer.slice(-300)).toBe(fragment)
+})
+
+test('authoritative finished tool arguments beat deltas; missing arguments are retained from deltas', () => {
+  const r = createReducer()
+  feed(r, add(0, call('a')))
+  feed(r, delta('function_call_arguments', 0, '{"file_path":"draft"}'))
+  expect(feed(r, done(0, call('a', 'Read', '{"file_path":"final"}'))).at(-1)).toMatchObject({ json: '{"file_path":"final"}' })
+  feed(r, add(1, call('b')))
+  feed(r, delta('function_call_arguments', 1, '{"file_path":"kept"}'))
+  feed(r, done(1, { type: 'function_call', call_id: 'b', name: 'Read' }))
+  expect(r.items[1]).toMatchObject({ arguments: '{"file_path":"kept"}' })
+  expect(r.toolUses.map(t => t.input)).toEqual([{ file_path: 'final' }, { file_path: 'kept' }])
 })

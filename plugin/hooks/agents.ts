@@ -1,11 +1,12 @@
 import type { AgentSpawnInput, EngineInterface, On, Origin } from 'claude-code'
-import type { ClaudexAgent, Mode, Tier } from '../types/index.d.ts'
+import type { ClaudexAgent, Family, Mode, Tier } from '../types/index.d.ts'
 import { adversaryModel, checkedOutput, cwdRequest, efforts, families, instructionsRequest, modelsRequest, parseCwd, parseModels, parseStatus, resolveModel, statusRequest } from './cli.ts'
 import { clearAgentCalls } from './approve.ts'
 import { startHistory } from './history.ts'
 import type { History } from './history.ts'
 import type { Item } from './openai.ts'
 import { ADVERSARY_PROMPT, READ_PROMPT, WRITE_PROMPT, workflowPrompt } from './prompts.ts'
+import { BRIEF_LOST } from './reviews.ts'
 import { agentsChanged, contextCurrent, isCurrent, live, onPolicyChange, onSessionReady, onTick, publishRegistry, syncSessionCurrent } from './session.ts'
 
 export type { ClaudexAgent, Tier } from '../types/index.d.ts'
@@ -31,10 +32,14 @@ export const systemPrompt = (agent: ClaudexAgent): string => agent.tier === 'adv
 
 export type Run = {
   agent: ClaudexAgent; slot: symbol | null; history?: History; retained: Record<string, Item[]>; seen: Set<string>
-  child: boolean; activity: number; reported?: boolean; turnId?: string; priorTurn?: string; prepare?: Promise<void>
+  family: Family; child: boolean; activity: number; turnId?: string; priorTurn?: string
+  completed: Promise<void>; complete: () => void
 }
 const runs = new Map<string, Run>(), labels = new Set<string>(), slots = new Set<symbol>()
-const pending = new Set<Promise<void>>(), stoppingReports = new Map<string, number>()
+const pending = new Set<Promise<void>>()
+const ownedIds = new Map<string, { session: string; workflow: boolean }>()
+const ownedLabels = new Set<string>()
+const finished = new Set<string>()
 const ended = new Map<string, string>(), waking = new Map<string, symbol>()
 const bound: ((id: string, spawn: AgentSpawnInput, origin: Origin, agent: ClaudexAgent) => void)[] = []
 export const onAgentBound = (fn: typeof bound[number]): void => { bound.push(fn) }
@@ -42,16 +47,25 @@ let epoch = 0
 export const runFor = (id: string): Run | undefined => runs.get(id)
 export const agentFor = (id: string): ClaudexAgent | undefined => runFor(id)?.agent
 export const runningCount = (): number => slots.size
-export const labelAssigned = (model: string): boolean => labels.has(model)
+export const labelAssigned = (model: string): boolean => ownedLabels.has(model)
+export function ownershipError(id: string, session = live.session): string | undefined {
+  const owner = ownedIds.get(id)
+  if (!owner) return
+  if (owner.session !== session) return 'agent started in an earlier conversation; spawn a new agent'
+  if (!runFor(id)) return owner.workflow ? 'Workflow conversation history is unavailable; start a new Workflow agent'
+    : 'agent ownership metadata is unavailable; spawn a new agent'
+}
 const active = (state: string) => state === 'pending' || state === 'running' || state === 'waiting'
 
 function newRun(agent: ClaudexAgent, slot: symbol | null): Run {
-  return { agent, slot, retained: Object.create(null), seen: new Set(), child: false, activity: 0 }
+  const family = agent.family ?? (agent.tier === 'adversary' ? adversaryModel({ CLAUDEX_ADVERSARY_MODEL: agent.model.slug }).family : agent.tier)
+  let complete!: () => void
+  const completed = new Promise<void>(resolve => { complete = resolve })
+  return { agent, slot, family, retained: Object.create(null), seen: new Set(), child: false, activity: 0, completed, complete }
 }
 function publish(): Promise<void> {
-  const entries = Object.fromEntries([...runs].map(([id, { agent, prepare }]) => [id, {
+  const entries = Object.fromEntries([...runs].map(([id, { agent }]) => [id, {
     ...agent, model: { ...agent.model },
-    ...(prepare ? { cwdError: 'the agent working directory could not be verified' } : {}),
     // Review artifacts and reports are not part of the published registry.
     ...(agent.tier === 'adversary' ? { prompt: null, final: null } : {}),
   }]))
@@ -67,12 +81,33 @@ export function touch(run: Run, now?: number): void {
   ++run.activity
   if (now !== undefined) run.agent.lastActive = Math.max(run.agent.lastActive, now)
 }
+function discardWorkflow(run: Run): void {
+  run.history = undefined
+  run.retained = Object.create(null)
+  run.seen.clear()
+}
+function trimFinished(): void {
+  while (finished.size > 100) {
+    const oldest = finished.values().next().value!
+    finished.delete(oldest)
+    runs.delete(oldest)
+    ended.delete(oldest)
+  }
+}
 function finish(id: string, run: Run, state: 'idle' | 'done' = 'done'): void {
   if (run.slot !== null) slots.delete(run.slot)
   run.slot = null
-  run.history = undefined
   clearAgentCalls(id)
   run.agent.state = state
+  run.complete()
+  if (run.agent.workflow) {
+    discardWorkflow(run)
+    runs.delete(id)
+    ended.delete(id)
+  } else {
+    finished.add(id)
+    trimFinished()
+  }
   void publish()
 }
 export async function waitForSpawn($: EngineInterface, id: string, signal: AbortSignal): Promise<void> {
@@ -94,10 +129,31 @@ async function checkedCwd($: EngineInterface, mode: Mode, path: string): Promise
   const request = cwdRequest($.plugin.root, mode, path)
   return parseCwd(await $.process.run(request.argv, request.init))
 }
-function suppliedCwd(e: AgentSpawnInput): string | undefined {
-  // The current API exposes cwd; accept a resolved worktree path if the engine supplied one with isolation.
-  const isolation = (e as AgentSpawnInput & { isolation?: { cwd?: string; path?: string } }).isolation
-  return isolation?.cwd ?? isolation?.path ?? e.cwd
+export async function initializeDirectory($: EngineInterface, run: Run, check: () => void): Promise<void> {
+  if (run.agent.cwdError) throw new Error(run.agent.cwdError)
+  if (run.agent.workflow && run.agent.prompt === null) throw new Error('Workflow conversation history is unavailable; start a new Workflow agent')
+  if (run.agent.cwdPinned) return
+  const cwd = await checkedCwd($, run.agent.mode, await $.session.cwd())
+  check()
+  if (run.agent.expectedCwd !== undefined && cwd !== run.agent.expectedCwd) throw new Error('agent working directory changed on resume')
+  if (run.agent.workflow) {
+    const request = instructionsRequest($.plugin.root, cwd)
+    const instructions = checkedOutput(await $.process.run(request.argv, request.init), 'instructions')
+    check()
+    run.history = startHistory(cwd, instructions, run.agent.prompt ?? '')
+  }
+  run.agent.cwd = cwd
+  run.agent.cwdPinned = true
+  void publish()
+}
+async function waitForCompletion($: EngineInterface, run: Run, signal: AbortSignal): Promise<void> {
+  if (!run.slot || signal.aborted) return
+  let stop!: () => void
+  const cutoff = new Promise<void>(resolve => { stop = resolve })
+  const timer = $.clock.after(750, stop)
+  signal.addEventListener('abort', stop, { once: true })
+  try { await Promise.race([cutoff, run.completed]) }
+  finally { timer.cancel(); signal.removeEventListener('abort', stop) }
 }
 async function reconcile(token: number): Promise<void> {
   const ctx = contextCurrent()
@@ -130,16 +186,27 @@ export function registerAgents(on: On): void {
   onSessionReady(async (_token, snapshot) => {
     ++epoch
     registration = ''
-    for (const map of [runs, labels, slots, pending, stoppingReports, ended, waking]) map.clear()
+    for (const run of runs.values()) {
+      if (run.agent.workflow) discardWorkflow(run)
+      run.complete()
+    }
+    for (const map of [runs, labels, slots, ended, waking, finished]) map.clear()
     clearAgentCalls()
     if (snapshot) {
-      for (const label of snapshot.labels) labels.add(label)
+      for (const label of snapshot.labels) { labels.add(label); ownedLabels.add(label) }
       for (const [id, agent] of Object.entries(snapshot.entries)) {
         labels.add(agent.label)
+        ownedLabels.add(agent.label)
+        ownedIds.set(id, { session: live.session, workflow: agent.workflow })
         const slot = active(agent.state) ? Symbol() : null
         if (slot) slots.add(slot)
-        runs.set(id, newRun({ ...agent }, slot))
+        else if (agent.workflow) continue
+        // A restored Workflow has no module-memory conversation, regardless of its directory state.
+        const lostBrief = slot && agent.tier === 'adversary' && !agent.prompt
+        runs.set(id, newRun({ ...agent, ...(agent.workflow ? { prompt: null } : {}), ...(lostBrief ? { cwdError: BRIEF_LOST } : {}) }, slot))
+        if (!slot) finished.add(id)
       }
+      trimFinished()
     }
     await publish()
   })
@@ -183,8 +250,7 @@ export function registerAgents(on: On): void {
     let wake: symbol | undefined
     try {
       const token = await syncSessionCurrent()
-      const at = epoch
-      pending.add(flight)
+      const at = epoch, session = live.session
       const status = statusRequest($.plugin.root)
       const policy = parseStatus(await $.process.run(status.argv, status.init)).policy
       const check = () => {
@@ -198,7 +264,8 @@ export function registerAgents(on: On): void {
       if (id !== undefined && (!prior || prior.agent.tier !== tier || prior.agent.cwdError || !prior.agent.cwd || prior.agent.workflow)) {
         return { deny: `claudex: cannot resume GPT agent ${id}: its confinement metadata is unavailable; spawn a new agent` }
       }
-      if (prior?.slot || (id !== undefined && waking.has(id))) return { deny: `claudex: agent ${id} is already running` }
+      if (prior?.slot) { await waitForCompletion($, prior, next.signal); check() }
+      if (prior?.slot || (id !== undefined && (waking.has(id) || runFor(id) !== prior))) return { deny: `claudex: agent ${id} is already running` }
       const parsedLimit = Number(policy.CLAUDEX_MAX_PARALLEL)
       const limit = Number.isInteger(parsedLimit) && parsedLimit >= 1 && parsedLimit <= 16 ? parsedLimit : 4
       if (slots.size >= limit) return { deny: `claudex: ${limit} GPT agents already running (CLAUDEX_MAX_PARALLEL=${limit})` }
@@ -207,53 +274,49 @@ export function registerAgents(on: On): void {
       if (id !== undefined) { wake = slot; waking.set(id, slot) }
       agentsChanged(runningCount())
       const access = policy.CLAUDEX_WORKER_MODE === 'read' || prior?.agent.mode === 'read' || tier === 'adversary' ? 'read' : 'edit'
-      const parentCwd = (e.parentAgentId ? agentFor(e.parentAgentId)?.cwd : undefined) ?? contextCurrent().cwd
-      const supplied = suppliedCwd(e)
-      const cwd = await checkedCwd($, access, prior?.agent.cwd ?? supplied ?? parentCwd)
+      const cwd = await checkedCwd($, access, e.cwd ?? await $.session.cwd())
       check()
       const probe = modelsRequest($.plugin.root)
       const catalog = await $.process.run(probe.argv, probe.init).then(parseModels).catch(() => null)
       check()
       // Resume cannot rewrite a model in the engine. Its wire model is pinned here for the new run.
       const selected = resolveModel(tier, catalog, policy)
+      const family = tier === 'adversary' ? adversaryModel(policy).family : tier
       const now = await $.clock.now()
       check()
-      const run = newRun({ tier, mode: access, cwd, prompt: prior ? prior.agent.prompt : e.prompt, final: prior?.agent.final ?? null,
+      const expectedCwd = prior?.agent.cwdPinned ? prior.agent.cwd : prior?.agent.expectedCwd
+      const run = newRun({ tier, family, mode: access, cwd: prior?.agent.cwd ?? cwd, prompt: prior ? prior.agent.prompt : e.prompt, final: prior?.agent.final ?? null,
         model: selected.model, label: selected.model.slug, effort: selected.effort, workflow: !!e.workflow,
-        started: now, lastActive: now, state: 'running' }, slot)
-      if (prior) { run.retained = prior.retained; run.seen = prior.seen; run.priorTurn = prior.turnId ?? prior.priorTurn }
-      if (e.workflow) {
-        const request = instructionsRequest($.plugin.root, cwd)
-        const instructions = checkedOutput(await $.process.run(request.argv, request.init), 'instructions')
-        check()
-        run.history = startHistory(cwd, instructions, e.prompt)
+        started: now, lastActive: now, state: 'running', ...(expectedCwd === undefined ? {} : { expectedCwd }) }, slot)
+      if (prior) {
+        run.retained = prior.retained
+        run.seen = prior.seen
+        run.priorTurn = prior.turnId ?? prior.priorTurn
       }
-      labels.add(run.agent.label)
-      if (prior) labels.add(prior.agent.label)
-      void publish()
       const spawned = await next(e.resume ? e : { ...e, model: run.agent.label })
-      if (!spawned.deny && spawned.agentId && at === epoch) {
+      if (!spawned.deny && spawned.agentId) {
         const agentId = spawned.agentId
+        if (!e.workflow) {
+          const listed = await $.agent.list().catch(() => [])
+          const actual = listed.find(info => info.id === agentId)
+          if (actual && actual.type !== e.subagentType) return spawned
+        }
+        const hostSession = await $.session.id().catch(() => session)
+        if (at !== epoch || hostSession !== session) {
+          if (!runFor(agentId)) ownedIds.set(agentId, { session, workflow: !!e.workflow })
+          return spawned
+        }
+        ownedIds.set(agentId, { session, workflow: !!e.workflow })
+        labels.add(run.agent.label)
+        ownedLabels.add(run.agent.label)
+        if (spawned.model.startsWith('gpt-')) { labels.add(spawned.model); ownedLabels.add(spawned.model) }
+        finished.delete(agentId)
         runs.set(agentId, run)
         slot = null
         for (const fn of bound) {
           try { fn(agentId, e, next.origin, run.agent) }
           catch { /* A subscriber cannot deny an already started agent. */ }
         }
-        // The worktree may only be visible on the returned agent. Pin its run by id
-        // immediately, but do not allow requests or tools until the directory is verified.
-        if (!e.workflow && !prior && !supplied) {
-          run.prepare = (async () => {
-            const listed = await $.agent.list().catch(() => [])
-            const actual = listed.find(info => info.id === agentId)?.cwd
-            if (actual && actual !== cwd) {
-              try { run.agent.cwd = await checkedCwd($, access, actual) }
-              catch { run.agent.cwdError = 'the agent working directory could not be verified' }
-            }
-          })()
-          try { await run.prepare } finally { run.prepare = undefined }
-        }
-        if (at !== epoch) return spawned
         await publish()
       }
       return spawned
@@ -271,22 +334,7 @@ export function registerAgents(on: On): void {
     const run = runFor(id)
     if (run && ended.get(id) !== e.turnId && run.priorTurn !== e.turnId && (!run.turnId || run.turnId === e.turnId)) {
       ended.set(id, e.turnId)
-      if (!run.reported && !run.agent.workflow && e.isAborted) stoppingReports.set(id, (stoppingReports.get(id) ?? 0) + 1)
       if (run.slot) finish(id, run)
-    }
-    return next(e)
-  })
-  on('agent.report', { subagentType: /^claudex:gpt-/ }, ($, e, next) => {
-    const run = runFor(e.agentId)
-    if (run && !run.agent.workflow && tierOf(e.subagentType) === run.agent.tier) {
-      const late = stoppingReports.get(e.agentId) ?? 0
-      if (e.status === 'stopped' && late) {
-        if (late === 1) stoppingReports.delete(e.agentId)
-        else stoppingReports.set(e.agentId, late - 1)
-      } else {
-        run.reported = true
-        if (run.slot) finish(e.agentId, run)
-      }
     }
     return next(e)
   })

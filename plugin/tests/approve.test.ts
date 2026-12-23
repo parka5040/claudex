@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import type { EngineInterface, On } from 'claude-code'
-import { assertNewCall, recordGptCall, registerApproval, settleGptCall } from '../hooks/approve.ts'
+import { assertNewCall, recordConfinedCall, recordGptCall, registerApproval, settleGptCall } from '../hooks/approve.ts'
 
 test('approval needs exact call id, agent id and tool; ask only is upgraded', async () => {
   type Verdict = { decision: 'ask' | 'allow' | 'deny'; reason?: string }
@@ -17,6 +17,8 @@ test('approval needs exact call id, agent id and tool; ask only is upgraded', as
   expect((await check('b')).decision).toBe('ask')
   expect((await check('a', 'Write')).decision).toBe('ask')
   expect((await check('a', 'Read', 'wrong')).decision).toBe('ask')
+  expect((await check('a')).decision).toBe('ask')
+  recordConfinedCall('call-1', 'a', 'Read', {})
   expect((await check('a')).decision).toBe('allow')
   core = { decision: 'allow' }
   expect(await check('a')).toBe(core)

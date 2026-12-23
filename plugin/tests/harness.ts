@@ -31,6 +31,8 @@ export type Options = {
   listed?: AgentInfo[]
   listAgents?: () => Promise<AgentInfo[]>
   sessionId?: string
+  cwd?: string
+  registerAgent?: (name: string) => Promise<void>
   route?: (call: Call, clock: MockClock) => StubRun | Promise<StubRun>
   spawn?: (e: AgentSpawnInput) => AgentSpawnResult | Promise<AgentSpawnResult>
   child?: (e: ProcessSpawnRequest, signal: AbortSignal) => AsyncGenerator<ProcessSpawnChunk, ProcessSpawnResult>
@@ -67,9 +69,10 @@ export function harness(on: On, opts: Options): Harness {
   const stored = new Map<string, unknown>()
   const children: ProcessSpawnRequest[] = []
   const appended: string[] = []
-  let root = ''
+  let root = '', sessionCwd = '/repo'
 
-  on('session.start', ($, e) => { root = $.plugin.root; return { cwd: e.cwd } })
+  on('session.start', ($, e) => { root = $.plugin.root; sessionCwd = e.cwd; return { cwd: e.cwd } })
+  if (opts.cwd !== undefined) on('session.cwd', () => ({ value: opts.cwd ?? sessionCwd }))
   on('session.id', async () => { if (opts.readSession) await opts.readSession(); return { value: opts.sessionId ?? 'session-a' } })
   // The kit exposes no dispatch identity on state.get, so this stub cannot
   // freeze a per-dispatch snapshot. Correctness tests never rely on rereads.
@@ -100,7 +103,7 @@ export function harness(on: On, opts: Options): Harness {
   on('store.delete', ($, e) => { stored.delete(e.key); return { value: undefined } })
   on('store.keys', () => ({ value: [...stored.keys()] }))
   on('tool.register', ($, e) => { tools.push(e.name); return { value: { tool: `mcp__claudex__${e.name}` } } })
-  on('agent.register', ($, e) => { agents.push(e); return { value: { agent: `claudex:${e.name}` } } })
+  on('agent.register', async ($, e) => { if (opts.registerAgent) await opts.registerAgent(e.name); agents.push(e); return { value: { agent: `claudex:${e.name}` } } })
   on('agent.list', async () => ({ value: opts.listAgents ? await opts.listAgents() : listed }))
   on('tool.check', ($, e) => { checks.push({ tool: e.tool, input: e.input }); return opts.check ?? { decision: 'allow' } })
   on('command.register', ($, e) => { commands.push(e.name); return { value: { command: e.name } } })
@@ -155,3 +158,10 @@ export function deferred<T = void>(): { promise: Promise<T>; resolve: (value: T)
 
 export const registry = (h: Harness): Registry | undefined => h.state.get('claudex:registry')?.value as Registry | undefined
 export const entry = (h: Harness, id = 'a') => registry(h)?.entries[id]
+
+// Review tests supply their own per-hook cwd; core tests use this default.
+export function coreHarness(on: On, opts: Options): Harness {
+  let cwd = opts.cwd
+  Object.defineProperty(opts, 'cwd', { get: () => cwd ?? '/repo', set: value => { cwd = value } })
+  return harness(on, opts)
+}

@@ -164,3 +164,24 @@ Codex `rust-v0.177.3` `ModelInfo::resolve_reasoning_effort` sends `ultra` as the
 `multi_agent_reasoning_effort` (else `max`) and `persistent` as `"disabled"`; Codex also adds a
 persistent-mode developer message and a 24 h deadline. claudex 0.6.0 sends `max` for `ultra` and
 `disabled` for `persistent` (offering models only), without Codex's persistent prompt.
+
+## Native mod and Sign in with ChatGPT (2026-12-23, Claude Code 2.1.357)
+
+| Check | Result |
+|---|---|
+| `GET https://api.openai.com/v1/models` with a Sign in with ChatGPT (SIWC) token | same catalog shape as today (`models[]` with `slug`, `visibility`, `priority`, `supported_reasoning_levels`, `context_window`); serves gpt-6-luna, gpt-6.1-terra, gpt-6.2-sol, gpt-6.3-astra |
+| `POST https://api.openai.com/v1/responses`, all four tiers | 200; namespaced tools, parallel calls, `prompt_cache_key`, `include: reasoning.encrypted_content` accepted |
+| Encrypted reasoning echoed back / corrupted | accepted / 400 `invalid_encrypted_content` |
+| Effort on 6.3 Astra | low..max and `disabled` 200; `ultra` and `persistent` 400 `invalid_value` |
+| Token refresh, revocation | refresh token rotates; revoke returns 200 |
+| `$.http.stream` | **truncates silently at 4 MiB** and refuses request bodies over 4 MiB |
+| Child process via `$.process.spawn` | 6 MiB response and 5 MiB request intact |
+| Wire size | about 279 bytes of SSE per output token |
+| Workflow `agent({agentType})` served by `turn.step` | works; `$.session.messages({agentId})` answers `{ deny }` for it, so the mod must keep the conversation itself |
+| `agent.report` hook on a mod-spawned agent | the rewritten text is what the main session receives; the session treats an agent id it was never told about as foreign |
+| A `turn.step` hook that throws, returns nothing, or throws after partial output | its registration `.catch` answers; no request reaches Anthropic. A thrown abort is skipped even with `.catch`, so the hook must return normally when cancelled |
+| Order of events | `agent.spawn`'s `next` returns the agent id before that agent's first step, for foreground, background and three parallel Workflow agents. `agent.report` precedes `turn.complete` on completion and follows it when stopped. `turn.complete` fires for Workflow agents |
+| TaskStop on a step's child process | SIGTERM; a descendant in its own session survives |
+| Hook budget in this build | 40 s of the hook's own time, 15 s in `.catch` |
+
+Not tested: one model call longer than 10 minutes.

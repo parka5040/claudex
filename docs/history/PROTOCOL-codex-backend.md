@@ -1,5 +1,7 @@
 # PROTOCOL.md — ChatGPT-auth Codex Responses backend, as spoken by openai/codex
 
+> Historical reference. claudex 1.0 does not use this backend; see the [native mod and Sign in with ChatGPT design](../superpowers/specs/2026-12-23-native-mod-siwc-design.md).
+
 Reference for the claudex proxy (Anthropic Messages -> OpenAI Responses on the ChatGPT Codex backend).
 Original observations were read from source; no model requests were sent. The 0.163.0 delta
 below uses the approved design's source citations and is marked `INFERRED` where not independently

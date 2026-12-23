@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import { resolveModel, sandboxCommand, shellQuote } from '../hooks/cli.ts'
-import { complete, deferred, entry, harness, spawn, start, status, stub } from './harness.ts'
+import { complete, deferred, entry, coreHarness as harness, spawn, start, status, stub } from './harness.ts'
 
 const workflow = { runId: 'wf_1', agentIndex: 1 }
 
@@ -61,7 +61,7 @@ test('parallel same-tier workflows reserve synchronously and bind exact returned
   expect(h.statuses.at(-1)).toBe('1 running')
 })
 
-test('cap releases on deny, throw, completion and report, then is reacquired on resume', async ($, on) => {
+test('cap releases on deny, throw and completion, then is reacquired on resume', async ($, on) => {
   const h = harness(on, { status: status({ CLAUDEX_MAX_PARALLEL: '1' }), spawn(e) {
     if (e.description === 'deny') return { deny: 'downstream' }
     if (e.description === 'throw') throw new Error('boom')
@@ -108,15 +108,6 @@ test('foreign spawns pass untouched and never run claudex commands', async ($, o
   expect(entry(h, 'a')).toBeUndefined()
 })
 
-test('isolated working directory reported by the engine is canonicalized before step or tool use', async ($, on) => {
-  const h = harness(on, { status: status(), listed: [{ id: 'a', cwd: '/isolated', status: 'running', type: 'claudex:gpt-sol' }] as never,
-    route: ({ argv }) => argv[1] === 'status' ? stub(JSON.stringify(status())) : argv[1] === 'check-cwd' ?
-      stub(argv[5] === '/isolated' ? '/real-worktree\n' : '/repo\n') : stub('{}') })
-  await start($); await spawn($)
-  expect(h.calls.filter(c => c.argv[1] === 'check-cwd').map(c => c.argv[5])).toEqual(['/repo', '/isolated'])
-  expect(entry(h)?.cwd).toBe('/real-worktree')
-})
-
 test('unusable catalog entries never select retired terra and fall back to sol', async ($, on) => {
   const h = harness(on, { status: status(), route: ({ argv }) => argv[1] === 'status' ? stub(JSON.stringify(status())) :
     argv[1] === 'check-cwd' ? stub('/repo\n') : stub(JSON.stringify({ models: { terra: { slug: 'gpt-5.6-terra', persistent: true, context: 400 } } })) })
@@ -153,4 +144,33 @@ test('a versioned adversary model means the family current model', () => {
   const catalog = { source: 'backend' as const, age_s: 0, models: { astra: { slug: 'gpt-6.3-astra', persistent: true, context: 1 } } }
   expect(resolveModel('adversary', catalog, { CLAUDEX_ADVERSARY_MODEL: 'gpt-6.2-astra@max' })).toEqual({ model: catalog.models.astra, effort: 'max' })
   expect(resolveModel('adversary', null, { CLAUDEX_ADVERSARY_MODEL: 'gpt-5.6-terra' })).toMatchObject({ model: { slug: 'gpt-6.1-terra' }, effort: 'medium' })
+})
+
+test('spawn uses the parent directory at dispatch and does not bind a rewritten native type', async ($, on) => {
+  const h = harness(on, { status: status(), cwd: '/parent-current', listed: [{ id: 'a', type: 'Explore' }] as never })
+  await start($, '/original')
+  expect((await spawn($)).agentId).toBe('a')
+  expect(h.calls.find(c => c.argv[1] === 'check-cwd')?.argv[5]).toBe('/parent-current')
+  expect(entry(h)).toBeUndefined()
+  expect(h.statuses.at(-1)).toBe('idle')
+})
+
+test('agent report holds capacity and an immediate resume waits for turn.complete', async ($, on) => {
+  const h = harness(on, { status: status({ CLAUDEX_MAX_PARALLEL: '1' }) })
+  await start($); await spawn($)
+  await $.agent.report({ agentId: 'a', subagentType: 'claudex:gpt-sol', provider: { plugin: 'claudex', tier: 'user' }, status: 'completed', text: 'answer' })
+  expect((await spawn($, { description: 'b' })).deny).toContain('1 GPT agents already running')
+  const resume = spawn($, { resume: { agentId: 'a' } })
+  await h.clock.advance(0)
+  await complete($)
+  expect((await resume).agentId).toBe('a')
+})
+
+test('keeps only one hundred finished runs and treats the oldest as unavailable to resume', async ($, on) => {
+  const h = harness(on, { status: status() })
+  await start($)
+  for (let i = 0; i <= 100; i++) { await spawn($, { description: `run-${i}` }); await complete($, `run-${i}`) }
+  expect(Object.keys((h.state.get('claudex:registry')?.value as { entries: object }).entries)).toHaveLength(100)
+  expect(entry(h, 'run-0')).toBeUndefined()
+  expect((await spawn($, { resume: { agentId: 'run-0' } })).deny).toContain('metadata')
 })

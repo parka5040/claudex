@@ -1,9 +1,7 @@
 ---
 name: status
-description: Show claudex proxy health, Codex login time left, and policy
+description: Show claudex policy, ChatGPT sign-in and cached model resolutions
 disable-model-invocation: true
 ---
 
-Run `claudex-worker status` and show the result, including any model resolutions. Default tiers are luna, terra, sol and astra. If `codex_token_hours_left` is below 24 or unreadable, tell the user that running `codex exec 'ok'` refreshes the login. If `ours=NO`, tell the user another process holds the claudex port and workers will refuse to run until it is gone.
-
-This skill is the fallback while Claude Mods is early access. When the claudex mod is loaded, `/claudex status` shows the same without a model turn.
+Run `claudex status` and show the result. If sign-in is needed, tell the user to run `/claudex login`. See https://chatgpt.com/settings/usage for plan usage. `/claudex status` gives the same view without a model turn, and `/claudex workers` opens the agent pane.

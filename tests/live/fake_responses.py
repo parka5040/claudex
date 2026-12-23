@@ -12,6 +12,10 @@ def script(words, outs):
                            call("Bash", {"command": f"echo from-bash > {W}/bash.txt; echo RC1=$?; touch $HOME/ESCAPED 2>&1; ls $HOME/.config 2>&1 | head -3; curl -sm2 https://example.com >/dev/null; echo NET=$?"})]
         if k == 2: return [call("Read", {"file_path": "/etc/hostname"}), call("Read", {"file_path": f"{W}/link"}), call("Edit", {"file_path": f"{W}/out.txt", "old_string": "written", "new_string": "edited"})]
         return "REPORT " + " || ".join(str(o)[:260] for o in outs)
+    if "SCENARIO-WORKTREE" in words:
+        # Writes to its own directory with a relative path, then tries the main checkout.
+        if k == 0: return [call("Bash", {"command": "pwd; echo isolated > wt.txt; echo leaked > " + W + "/leak.txt; echo RC=$?"}), call("Write", {"file_path": W + "/leak2.txt", "content": "leaked"})]
+        return "WORKTREE-REPORT " + " || ".join(str(o)[:300] for o in outs)
     if "SCENARIO-READ" in words:
         return [call("Read", {"file_path": f"{W}/a.txt"})] if k == 0 else "READ-REPORT " + str(outs[-1])[:60]
     if "SCENARIO-SEARCH" in words:
@@ -35,7 +39,9 @@ class H(http.server.BaseHTTPRequestHandler):
         outs = [i["output"] for i in body["input"] if i.get("type") == "function_call_output"]
         r = script(words, outs)
         rec = dict(model=body["model"], effort=body["reasoning"]["effort"], keys=sorted(body), tools=[t["name"] for ns in body["tools"] for t in ns["tools"]], outs=len(outs),
-                   kinds=[i.get("type") for i in body["input"]], auth=self.headers["authorization"][:12], scenario=[w for w in words.split() if w.startswith("SCENARIO")][:1], cwdline="Working directory:" in words)
+                   kinds=[i.get("type") for i in body["input"]], auth=self.headers["authorization"][:12], scenario=[w for w in words.split() if w.startswith("SCENARIO")][:1], cwdline="Working directory:" in words,
+                   # What the agent saw. The assertions read this, so they do not depend on how Haiku retells it.
+                   results=[str(o)[:600] for o in outs], followup="FOLLOWUP" in words and "HELLO" in words)
         with lock, LOG.open("a") as f: f.write(json.dumps(rec) + "\n")
         if r == 429:
             b = json.dumps({"error": {"code": "subscription_sharing_usage_limit_exceeded", "message": "Usage limit reached."}}).encode()

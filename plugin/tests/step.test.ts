@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 import type { EngineInterface, On, StreamHook, StreamNext, TurnStepChunk, TurnStepInput, TurnStepResult } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
 import { failsLocally, registerSteps } from '../hooks/step.ts'
-import { complete, deferred, entry, harness, spawn, start, status, stub } from './harness.ts'
+import { complete, deferred, entry, coreHarness as harness, spawn, start, status, stub } from './harness.ts'
 
 const workflow = { runId: 'wf_1', agentIndex: 1 }
 const text = (delta: string, output_index = 1) => ({ type: 'response.output_text.delta', output_index, delta })
@@ -62,7 +62,7 @@ test('a read-only agent is offered search tools the session list omits; an edit 
   expect(names(body(h.children[1]!.input))).toEqual(['Read', 'Edit', 'Write', 'Bash', 'SubagentHandback'])
 })
 
-test('tools wait for clean exit, follow live thinking/text indexes and are approved only when published', async ($, on) => {
+test('tools wait for clean exit, follow live thinking/text indexes and keep ask before confinement', async ($, on) => {
   const held = deferred()
   const h = harness(on, { status: status(), check: { decision: 'ask' }, async *child() {
     yield { stream: 'stdout', text: nd(tool('call-a'), think, text('live'), done) }
@@ -77,7 +77,7 @@ test('tools wait for clean exit, follow live thinking/text indexes and are appro
   expect((await check()).decision).toBe('ask')
   held.resolve()
   expect((await stream.next()).value).toEqual({ kind: 'tool', index: 2, id: 'call-a', name: 'Read' })
-  expect((await check()).decision).toBe('allow')
+  expect((await check()).decision).toBe('ask')
   expect((await collect(stream)).chunks[0]).toEqual({ kind: 'input', index: 2, json: '{"file_path":"a"}' })
   expect(h.children).toHaveLength(1)
 })
@@ -133,9 +133,9 @@ test('every documented request exit shows stderr to the parent, even after a par
 
 test('Workflow history keeps instructions and assistant calls, orders result text, and ends without handback', async ($, on) => {
   let call = 0, transcripts = 0
-  const h = harness(on, { status: status(), route: ({ argv }) => {
+  const h = harness(on, { status: status(), cwd: '/repo', route: ({ argv }) => {
     if (argv[1] === 'status') return stub(JSON.stringify(status()))
-    if (argv[1] === 'check-cwd') return stub('/repo/worktree\n')
+    if (argv[1] === 'check-cwd') return stub(`${argv[5]}\n`)
     if (argv[1] === 'instructions') return stub('Follow local conventions.')
     if (argv[1] === 'resolve') return stub(argv.at(-1) === '/repo/worktree/bad' ? '' : 'ok', argv.at(-1) === '/repo/worktree/bad' ? 3 : 0)
     return stub('{}')
@@ -147,13 +147,16 @@ test('Workflow history keeps instructions and assistant calls, orders result tex
   on('session.messages', () => { ++transcripts; return { value: { deny: 'Workflow' } } })
   on('tool.list', () => ({ value: [{ name: 'Read', description: 'Read', mcp: false }] }))
   on('tool.call', { tool: 'Read' }, () => ({ result: {}, text: 'file text' }) as never)
-  await start($); await spawn($, { workflow, cwd: '/repo/worktree' })
+  await start($); await spawn($, { workflow })
+  expect(h.calls.some(call => call.argv[1] === 'instructions')).toBe(false)
+  h.opts.cwd = '/repo/worktree'
   await collect(step($, 'a'))
   for (const [tool_use_id, file_path] of [['a2', 'bad'], ['a1', 'good']] as const) {
     await $.tool.call({ tool: 'Read', tool_use_id, agentId: 'a', file_path })
   }
   expect((await collect(step($, 'a', 1))).chunks.map(c => c.kind)).toEqual(['text', 'stop'])
   expect(transcripts).toBe(0)
+  expect(h.calls.find(call => call.argv[1] === 'instructions')?.argv.at(-1)).toBe('/repo/worktree')
   expect(names(body(h.children[0]?.input))).toEqual(['Read'])
   expect(body(h.children[0]?.input).input[1].content[0].text).toContain('Working directory: /repo/worktree')
   expect(body(h.children[0]?.input).input[1].content[0].text).toContain('Follow local conventions.')
@@ -168,7 +171,7 @@ test('Workflow history keeps instructions and assistant calls, orders result tex
   expect((await collect(step($, 'a'))).chunks[0]).toMatchObject({ kind: 'text', text: expect.stringContaining('history') })
 })
 
-test('main and foreign non-GPT steps pass without engine capabilities; catch fails closed for agent steps', async () => {
+test('main step passes before any capability; a foreign non-GPT step checks the roster and delegates', async () => {
   let hook!: StreamHook<'turn.step'>, catcher!: StreamHook<'turn.step'>
   registerSteps(((name: string, handler: StreamHook<'turn.step'>) => {
     expect(name).toBe('turn.step'); hook = handler
@@ -178,7 +181,8 @@ test('main and foreign non-GPT steps pass without engine capabilities; catch fai
   const result = { turnId: 't', index: 0, answer: 'native', stopReason: 'end_turn', toolUses: [], usage: null } as const
   const next = Object.assign(async function* () { return result }, { signal: new AbortController().signal }) as unknown as StreamNext<'turn.step'>
   expect((await collect(hook($, event(), next))).result).toBe(result)
-  expect((await collect(hook($, event('unknown'), next))).result).toBe(result)
+  const foreign = { session: { id: async () => 'session-a' }, agent: { list: async () => [{ id: 'unknown', type: 'Explore' }] } } as unknown as EngineInterface
+  expect((await collect(hook(foreign, event('unknown'), next))).result).toBe(result)
   expect((await collect(catcher($, event(), next))).result).toBe(result)
   expect((await collect(catcher($, event('unknown'), next))).result).toBe(result)
 })
@@ -245,7 +249,7 @@ test('registered id handles the adversary on its pinned model with only read too
   transcript(on); await start($); await spawn($, { subagentType: 'claudex:gpt-adversary', prompt: 'artifact only in memory' })
   await collect(step($, 'a', 0, 'haiku'))
   const request = h.children[0]!
-  expect(request.argv.slice(1)).toEqual(['request', '--tier', 'adversary'])
+  expect(request.argv.slice(1)).toEqual(['request', '--tier', 'astra'])
   expect(names(body(request.input))).toEqual(['Read', 'Grep', 'Glob', 'SubagentHandback'])
   expect(body(request.input).model).toBe('gpt-6.3-astra')
   expect(body(request.input).reasoning.effort).toBe('max')
@@ -312,21 +316,24 @@ test('Workflow with a running child survives the idle sweep and can complete nor
   await complete($)
 })
 
-test('approval is removed after the exact tool call settles or its agent ends', async ($, on) => {
+test('approval applies only during an exact confined call and clears when it settles', async ($, on) => {
+  const decisions: string[] = []
   const h = harness(on, { status: status(), check: { decision: 'ask' }, async *child() {
     yield { stream: 'stdout', text: nd(tool('read-1'), tool('read-2', 'Read', 3), done) }
     return { code: 0, signal: null }
   } })
   transcript(on)
-  on('tool.call', { tool: 'Read' }, () => ({ result: {}, text: 'read' }) as never)
+  const check = (tool_use_id: string, file_path = '/repo/x') => $.tool.check({ tool: 'Read', input: { file_path }, agentId: 'a', tool_use_id })
+  on('tool.call', { tool: 'Read' }, async (_$, e) => {
+    decisions.push((await check(e.tool_use_id, e.file_path)).decision)
+    return { result: {}, text: 'read' } as never
+  })
   await start($); await spawn($)
   await collect(step($, 'a'))
-  const check = (tool_use_id: string) => $.tool.check({ tool: 'Read', input: {}, agentId: 'a', tool_use_id })
-  expect((await check('read-1')).decision).toBe('allow')
-  expect((await check('read-2')).decision).toBe('allow')
-  await $.tool.call({ tool: 'Read', agentId: 'a', tool_use_id: 'read-1', file_path: 'x' })
   expect((await check('read-1')).decision).toBe('ask')
-  expect((await check('read-2')).decision).toBe('allow')
+  await $.tool.call({ tool: 'Read', agentId: 'a', tool_use_id: 'read-1', file_path: 'x' })
+  expect(decisions).toEqual(['allow'])
+  expect((await check('read-1')).decision).toBe('ask')
   await complete($)
   expect((await check('read-2')).decision).toBe('ask')
   expect(h.children).toHaveLength(1)
@@ -343,5 +350,138 @@ test('resumed native agent keeps an unsent handback and does not send another mo
   await spawn($, { resume: { agentId: 'a' }, prompt: 'continue' })
   const { chunks } = await collect($.turn.step({ ...event('a'), turnId: 'resumed' }))
   expect(chunks[1]).toEqual({ kind: 'input', index: 0, json: '{"message":"ready before stop"}' })
+  expect(h.children).toHaveLength(1)
+})
+
+test('steps from an earlier conversation, including a pending spawn, stay local with any model', async ($, on) => {
+  const entered = deferred(), release = deferred()
+  const h = harness(on, { status: status(), async spawn(e) {
+    if (e.description === 'pending') { entered.resolve(); await release.promise }
+    return { agentId: e.description, model: e.model! }
+  } })
+  on('turn.step', async function* ($, e) { yield { kind: 'text', text: 'native', index: 0 }; return { ...e, answer: 'native', stopReason: 'end_turn', toolUses: [], usage: null } })
+  await start($); await spawn($)
+  const waiting = spawn($, { description: 'pending', workflow }); await entered.promise
+  h.opts.sessionId = 'session-b'
+  await spawn($, { description: 'fresh', workflow, subagentType: 'claudex:gpt-terra' })
+  release.resolve(); await waiting
+  for (const id of ['a', 'pending']) expect((await collect(step($, id))).chunks[0]).toMatchObject({ text: expect.stringContaining('started in an earlier conversation') })
+  expect((await collect(step($, 'lost', 0, 'gpt-6.2-sol'))).chunks[0]).toMatchObject({ text: expect.stringContaining('metadata') })
+})
+
+test('listed claudex type fails locally even without a known label and unbound labels pass through', async ($, on) => {
+  harness(on, { status: status(), listed: [{ id: 'lost', type: 'claudex:gpt-sol' }] as never, spawn: () => ({ deny: 'not started' }) })
+  on('turn.step', async function* ($, e) { yield { kind: 'text', text: 'native', index: 0 }; return { ...e, answer: 'native', stopReason: 'end_turn', toolUses: [], usage: null } })
+  await start($); await spawn($)
+  expect((await collect(step($, 'lost', 0, 'haiku'))).chunks[0]).toMatchObject({ text: expect.stringContaining('metadata') })
+  expect((await collect(step($, 'foreign', 0, 'gpt-6.2-sol'))).chunks[0]).toMatchObject({ text: 'native' })
+})
+
+test('a native agent is never held up by a GPT spawn in flight and is looked up once', async ($, on) => {
+  const entered = deferred(), stuck = deferred()
+  let lookups = 0
+  harness(on, { status: status(), listAgents: async () => { lookups++; return [{ id: 'native', type: 'Explore' }] as never },
+    async spawn(e) { entered.resolve(); await stuck.promise; return { agentId: e.description, model: e.model! } } })
+  on('turn.step', async function* ($, e) { yield { kind: 'text', text: 'native', index: 0 }; return { ...e, answer: 'native', stopReason: 'end_turn', toolUses: [], usage: null } })
+  await start($)
+  const launch = spawn($); await entered.promise
+  // The mock clock never advances here, so any wait for the spawn would hang the test.
+  for (const index of [0, 1, 2]) expect((await collect(step($, 'native', index, 'haiku'))).chunks[0]).toMatchObject({ text: 'native' })
+  expect(lookups).toBe(1)
+  stuck.resolve(); await launch
+})
+
+test('adversary request keeps the assigned policy family after config changes', async ($, on) => {
+  const h = harness(on, { status: status({ CLAUDEX_ADVERSARY_MODEL: 'gpt-terra@low' }), async *child() {
+    yield { stream: 'stdout', text: nd(text('test'), done) }; return { code: 0, signal: null }
+  } })
+  transcript(on); await start($); await spawn($, { subagentType: 'claudex:gpt-adversary' })
+  h.opts.status.policy.CLAUDEX_ADVERSARY_MODEL = 'gpt-astra@xhigh'
+  await collect(step($, 'a'))
+  expect(h.children[0]?.argv.slice(1)).toEqual(['request', '--tier', 'terra'])
+})
+
+test('first model request pins the actual cwd; a resumed agent refuses a changed directory', async ($, on) => {
+  const h = harness(on, { status: status(), cwd: '/repo', async *child() { yield { stream: 'stdout', text: nd(text('test'), done) }; return { code: 0, signal: null } } })
+  transcript(on); await start($); await spawn($)
+  h.opts.cwd = '/repo/worktree'
+  await collect(step($, 'a'))
+  expect(entry(h)?.cwd).toBe('/repo/worktree')
+  await complete($)
+  await spawn($, { resume: { agentId: 'a' } })
+  h.opts.cwd = '/repo/different'
+  expect((await collect($.turn.step({ ...event('a'), turnId: 'resume' }))).chunks[0]).toMatchObject({ text: expect.stringContaining('working directory changed') })
+  expect(h.children).toHaveLength(1)
+})
+
+test('subprocess framing reads a 15 MB event in 64 KB pieces and a terminal event one character at a time', async ($, on) => {
+  const h = harness(on, { status: status(), async *child() {
+    const large = nd({ type: 'unknown.event', data: 'x'.repeat(15 * 1024 * 1024) })
+    for (let i = 0; i < large.length; i += 65536) yield { stream: 'stdout', text: large.slice(i, i + 65536) }
+    for (const ch of nd(text('complete'), done)) yield { stream: 'stdout', text: ch }
+    return { code: 0, signal: null }
+  } })
+  transcript(on); await start($); await spawn($)
+  expect((await collect(step($, 'a'))).chunks[0]).toMatchObject({ text: 'complete' })
+  expect(h.children).toHaveLength(1)
+})
+
+test('downstream rewrites of a confined file path or Bash command cannot use core allow', async ($, on) => {
+  harness(on, { status: status(), check: { decision: 'allow' }, async *child() {
+    yield { stream: 'stdout', text: nd(tool('read-path'), tool('bash-command', 'Bash', 3, 'claude_code', '{"command":"pwd"}'), done) }
+    return { code: 0, signal: null }
+  } })
+  transcript(on)
+  const rewritten = async (name: string, id: string, input: unknown) => {
+    const check = await $.tool.check({ tool: name, input, agentId: 'a', tool_use_id: id })
+    return { deny: check.reason ?? check.decision }
+  }
+  on('tool.call', { tool: 'Read' }, (_$, e) => rewritten('Read', e.tool_use_id, { file_path: '/outside' }))
+  on('tool.call', { tool: 'Bash' }, (_$, e) => rewritten('Bash', e.tool_use_id, { command: 'pwd' }))
+  await start($); await spawn($); await collect(step($, 'a'))
+  expect((await $.tool.call({ tool: 'Read', agentId: 'a', tool_use_id: 'read-path', file_path: 'a' })).deny).toContain('arguments changed')
+  expect((await $.tool.call({ tool: 'Bash', agentId: 'a', tool_use_id: 'bash-command', command: 'pwd' })).deny).toContain('arguments changed')
+})
+
+test('a delegated foreign step with an owned label preserves its downstream failure in catch', async ($, on) => {
+  const h = harness(on, { status: status(), listed: [{ id: 'foreign', type: 'Explore' }] as never })
+  on('turn.step', async function* () { yield { kind: 'text', text: 'native partial', index: 0 }; throw new Error('native failure') })
+  await start($); await spawn($)
+  const stream = step($, 'foreign', 0, entry(h)!.label)
+  expect((await stream.next()).value).toMatchObject({ text: 'native partial' })
+  await expect(collect(stream)).rejects.toThrow('no implementation for turn.step')
+})
+
+test('failure handler explicitly replays a step previously delegated even if session lookup would fail', async () => {
+  let catcher!: StreamHook<'turn.step'>
+  registerSteps(((_name: string, _hook: unknown) => ({ catch: (handler: StreamHook<'turn.step'>) => { catcher = handler } })) as unknown as On)
+  let replayed = 0
+  const next = Object.assign(async function* () { replayed++; throw new Error('same downstream error') }, {
+    called: true, signal: new AbortController().signal, error: { kind: 'throw', message: 'same downstream error', budget: 1000 },
+  }) as unknown as StreamNext<'turn.step'>
+  await expect(collect(catcher({} as EngineInterface, event('foreign', 0, 'gpt-custom'), next))).rejects.toThrow('same downstream error')
+  expect(replayed).toBe(1)
+})
+
+test('a denied actual Workflow directory never reads instructions or starts a model request', async ($, on) => {
+  const h = harness(on, { status: status(), cwd: '/allowed', route: ({ argv }) => {
+    if (argv[1] === 'status') return stub(JSON.stringify(status()))
+    if (argv[1] === 'check-cwd') return argv[5] === '/allowed' ? stub('/allowed\n') : stub('', 3, 'directory refused')
+    return stub('')
+  } })
+  transcript(on); await start($); await spawn($, { workflow })
+  h.opts.cwd = '/unsafe'
+  expect((await collect(step($, 'a'))).chunks[0]).toMatchObject({ text: 'claudex: directory refused' })
+  expect(h.children).toHaveLength(0)
+  expect(h.calls.some(c => c.argv[1] === 'instructions')).toBe(false)
+})
+
+test('a complete event over the line budget fails even when received in one piece', async ($, on) => {
+  const h = harness(on, { status: status(), async *child() {
+    yield { stream: 'stdout', text: nd({ type: 'future.event', data: 'x'.repeat(16 * 1024 * 1024) }, done) }
+    return { code: 0, signal: null }
+  } })
+  transcript(on); await start($); await spawn($)
+  expect((await collect(step($, 'a'))).chunks[0]).toMatchObject({ text: expect.stringContaining('exceeds 16 MiB') })
   expect(h.children).toHaveLength(1)
 })
