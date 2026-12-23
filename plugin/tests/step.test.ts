@@ -49,6 +49,19 @@ test('text stream repairs absent interactive background prompt, filters tools, a
   expect(h.children).toHaveLength(1)
 })
 
+test('a read-only agent is offered search tools the session list omits; an edit agent is not', async ($, on) => {
+  const h = harness(on, { status: status(), async *child() { yield { stream: 'stdout', text: nd(text('Done'), done) }; return { code: 0, signal: null } } })
+  on('session.messages', () => ({ value: [{ role: 'user', content: [{ type: 'text', text: 'env' }] }] }))
+  on('tool.list', () => ({ value: ['Read', 'Edit', 'Write', 'Bash'].map(name => ({ name, description: name, mcp: false })) }))
+  await start($)
+  await spawn($, { subagentType: 'claudex:gpt-adversary' })
+  await collect(step($, 'a'))
+  await spawn($, { description: 'b' })
+  await collect(step($, 'b'))
+  expect(names(body(h.children[0]!.input))).toEqual(['Read', 'Grep', 'Glob', 'SubagentHandback'])
+  expect(names(body(h.children[1]!.input))).toEqual(['Read', 'Edit', 'Write', 'Bash', 'SubagentHandback'])
+})
+
 test('tools wait for clean exit, follow live thinking/text indexes and are approved only when published', async ($, on) => {
   const held = deferred()
   const h = harness(on, { status: status(), check: { decision: 'ask' }, async *child() {

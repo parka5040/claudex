@@ -40,6 +40,8 @@ function repairPrompt(messages: Message[], prompt: string | null): Message[] {
 export function buildRequest(run: Run, messages: Message[], available: string[], cacheKey: string): { body: Record<string, unknown>; advertised: Set<string> } {
   const agent = run.agent
   const installed = new Set(available)
+  // Claude Code may list no Grep or Glob because main has Bash, yet it serves both to an agent without Bash.
+  if (agent.mode === 'read') { installed.add('Grep'); installed.add('Glob') }
   const tools = toolsFor(agent.mode).filter(name => installed.has(name)).map(name => TOOL_SCHEMAS[name])
     .filter((schema): schema is ToolSchema & NonNullable<typeof schema> => !!schema)
   if (!agent.workflow) tools.push(HANDBACK_SCHEMA)
