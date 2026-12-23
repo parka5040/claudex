@@ -736,6 +736,15 @@ def events(response):
         raise Failure("OpenAI SSE stream ended with a partial event", 7)
 
 
+def sanitize_failure_event(event):
+    response = event.get("response")
+    for fields in (event, event.get("error"), response.get("error") if isinstance(response, dict) else None):
+        if isinstance(fields, dict):
+            for key in ("code", "message"):
+                if isinstance(value := fields.get(key), str):
+                    fields[key] = clean_error(value)
+
+
 def http_error(response):
     body = response_object(response, optional=True)
     fields = body.get("error", body)
@@ -756,10 +765,12 @@ def rejected_model(paths, body, fields):
         if model_version(slug) is None or redact(slug) != slug:
             return
         if not known:
-            named = r"['\"`]?" + re.escape(slug) + r"['\"`]?"
-            reason = r"unknown|not (?:found|supported)|does not exist|unsupported"
+            named = rf"(?<![\w.-])['\"`]?(?-i:{re.escape(slug)})['\"`]?(?![\w.-])"
+            reason = r"(?:unknown|not (?:found|supported)|does not exist|unsupported)\b"
             if fields.get("param") != "model":
-                reason = rf"\bmodel\s+{named}\s+(?:(?:is|was)\s+)?(?:{reason})|\b(?:unknown|unsupported)\s+model:?\s+{named}(?![\w.-])"
+                reason = "|".join((rf"\bmodel\s+{named}\s+(?:(?:is|was)\s+)?{reason}",
+                                   rf"{named}\s+model\s+(?:(?:is|was)\s+)?{reason}",
+                                   rf"\b(?:unknown|unsupported)\s+model:?\s+{named}"))
             if not re.search(reason, message, re.I):
                 return
         with deadline(1, Temporary()), lock_dir(paths.state, "models.lock"):
@@ -793,6 +804,8 @@ def request(paths):
                                 raise Failure("OpenAI SSE stream has more than one terminal event", 7)
                             terminal = True
                         try:
+                            if kind in ("error", "response.failed"):
+                                sanitize_failure_event(event)
                             line = compact(redact_event(event, pattern) if pattern else event)
                         except (ValueError, RecursionError):
                             raise Failure("OpenAI SSE event is not valid JSON", 7) from None
@@ -820,6 +833,11 @@ def request(paths):
             if retry == len(paths.backoff):
                 raise
             time.sleep(paths.backoff[retry])
+            latest = auth_required(paths)
+            if latest["login_id"] != current["login_id"]:
+                raise Failure(NEED_LOGIN, 3)
+            if latest["generation"] > current["generation"]:
+                current = latest
             retry += 1
             continue
         if force_refresh:

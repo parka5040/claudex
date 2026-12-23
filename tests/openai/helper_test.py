@@ -19,7 +19,7 @@ import urllib.parse
 import urllib.request
 
 sys.dont_write_bytecode = True
-from fake_openai import FakeOpenAI, ISSUER, SCOPE, TERMINAL, event
+from fake_openai import FakeOpenAI, ISSUER, SCOPE, TERMINAL, compact, event
 
 HELPER = Path(__file__).resolve().parents[2] / "plugin/bin/claudex-openai"
 BODY = b'{"model":"gpt-6-luna","stream":true,"store":false}'
@@ -398,6 +398,78 @@ class HelperTest(unittest.TestCase):
             self.server.on_request = lambda h, _: h.stream(event({"type": kind}))
             self.request()
 
+    def test_06_retry_stops_if_login_changes_during_backoff(self):
+        for change in ("logout", "new-login", "needs-login"):
+            with self.subTest(change=change):
+                old = self.seed()
+                start = len(self.server.requests)
+                sent = threading.Event()
+
+                def temporarily_unavailable(h, number):
+                    if number == start + 1:
+                        h.reply(503, {"error": {"code": "overloaded"}})
+                        sent.set()
+                    else:
+                        h.stream(event(TERMINAL))
+
+                self.server.on_request = temporarily_unavailable
+                process = self.spawn("request", env={"CLAUDEX_TEST_BACKOFF": "1.5,0.01"}, data=BODY)
+                self.assertTrue(sent.wait(3))
+                if change == "logout":
+                    self.run_helper("logout")
+                elif change == "new-login":
+                    self.login()
+                else:
+                    self.seed(**(old | {"needs_login": True}))
+                out, _ = self.check(self.finish(process), 3)
+                self.assertEqual(out, b"")
+                self.assertEqual(len(self.server.requests), start + 1)
+        self.assertEqual(len(self.server.refreshes), 0)
+
+    def test_06_retry_adopts_rotated_access_token_during_backoff(self):
+        old = self.seed()
+        sent = threading.Event()
+
+        def temporarily_unavailable(h, number):
+            if number == 1:
+                h.reply(503, {"error": {"code": "overloaded"}})
+                sent.set()
+            else:
+                h.stream(event(TERMINAL))
+
+        self.server.on_request = temporarily_unavailable
+        process = self.spawn("request", env={"CLAUDEX_TEST_BACKOFF": "0.5,0.01"}, data=BODY)
+        self.assertTrue(sent.wait(3))
+        latest = self.seed(login_id=old["login_id"], generation=1)
+        out, _ = self.check(self.finish(process))
+        self.assertEqual(json.loads(out), TERMINAL)
+        self.assertEqual(len(self.server.requests), 2)
+        self.assertTrue(self.server.requests[1][0] == "Bearer " + latest["access_token"], "retry used stale access token")
+        self.assertEqual(len(self.server.refreshes), 0)
+
+    def test_06_failure_events_sanitize_only_error_fields(self):
+        self.seed()
+        # A JWT-shaped value, unrelated to any credential the helper loaded.
+        jwt_shape = "syntheticHeader.syntheticClaims.syntheticSignature"
+        line_breaks = "\x00\x1b\r\n\u2028\u2029\u202e"
+        error = {"code": "test_" + line_breaks + jwt_shape,
+                 "message": "report " + jwt_shape + line_breaks + "x" * 400}
+        cleaned = {"code": "test_[redacted]", "message": ("report [redacted]" + "x" * 400)[:300]}
+        ordinary = [dict(DELTA, delta=error["message"]),
+                    {"type": "response.function_call_arguments.delta", "delta": json.dumps(error)},
+                    {"type": "response.output_item.done", "item": {"type": "reasoning", "encrypted_content": jwt_shape}}]
+        for failure, expected in (
+            ({"type": "error", **error, "error": error, "param": jwt_shape},
+             {"type": "error", **cleaned, "error": cleaned, "param": jwt_shape}),
+            ({"type": "response.failed", "response": {"error": error, "id": jwt_shape}},
+             {"type": "response.failed", "response": {"error": cleaned, "id": jwt_shape}}),
+        ):
+            with self.subTest(kind=failure["type"]):
+                tail = [TERMINAL] if failure["type"] == "error" else []
+                self.server.on_request = lambda h, _: h.stream(*(event(x) for x in ordinary + [failure] + tail))
+                out, _ = self.request()
+                self.assertEqual(out.splitlines(), [compact(x) for x in ordinary + [expected] + tail])
+
     def test_06_request_limits_and_disconnect(self):
         self.seed()
         self.request(data=b"x" * (32 * 1024 * 1024 + 1), expected=7)
@@ -480,6 +552,32 @@ class HelperTest(unittest.TestCase):
         models, _ = self.run_helper("models")
         self.assertEqual(json.loads(models)["models"]["luna"]["slug"], "gpt-6-luna")
         self.assertEqual(self.server.models_calls, 3)
+
+    def test_07_slug_first_model_rejection_matches_only_requested_slug(self):
+        self.seed()
+        slug = "gpt-6.1-luna"
+        body = BODY.replace(b"gpt-6-luna", slug.encode())
+        self.server.catalog = [dict(visibility="list", slug=s) for s in (slug, "gpt-6-luna", "gpt-6.2-sol")]
+        self.run_helper("models")
+        initial = self.model_cache.read_bytes()
+
+        def unsupported(named):
+            self.server.on_request = lambda h, _: h.reply(400, {"error": {"code": "invalid_value", "message":
+                f"The '{named}' model is not supported when using Codex with a ChatGPT account."}})
+            self.request(data=body, expected=7)
+
+        for other in ("gpt-6.2-luna", slug + "-preview", "other-" + slug, slug.upper()):
+            with self.subTest(named=other):
+                unsupported(other)
+                self.assertEqual(self.model_cache.read_bytes(), initial)
+        models, _ = self.run_helper("models")
+        self.assertEqual(json.loads(models)["models"]["luna"]["slug"], slug)
+        self.assertEqual(self.server.models_calls, 1)
+        unsupported(slug)
+        self.assertEqual(set(json.loads(self.model_cache.read_bytes())["rejected"]), {slug})
+        models, _ = self.run_helper("models")
+        self.assertEqual(json.loads(models)["models"]["luna"]["slug"], "gpt-6-luna")
+        self.assertEqual(self.server.models_calls, 2)
 
     def test_08_logout_revokes_keeps_registration_and_logs_out_offline(self):
         self.login()
