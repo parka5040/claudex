@@ -29,8 +29,13 @@ check_footprint() {
         'tool.check' \
         'command.run{command=claudex}' \
         'ui.render{component=Pane,requestId=claudex-workers}' \
+        'ui.render{component=Pane,requestId=claudex-findings}' \
+        'ui.press{plugin=claudex,component=Pane,requestId=claudex-findings,element=/"^round:R[0-9a-f]{6}:[1-9][0-9]*$"/}' \
+        'tool.call{tool=mcp__claudex__review}' \
+        'tool.call{tool=mcp__claudex__verdict}' \
         'turn.complete' \
         'agent.report{subagentType=/"^claudex:gpt-"/}' \
+        'agent.report{subagentType=claudex:gpt-adversary}' \
         'turn.step' \
         'agent.spawn{subagentType=/"^claudex:gpt-"/}' \
         'agent.offer{agent=/"^claudex:gpt-"/}'; do
@@ -76,17 +81,18 @@ check_footprint() {
                 for entry in "${entries[@]}"; do
                     entry=${entry//[[:space:]]/}
                     case "$entry" in
-                        '$.agent.list'|'$.agent.register'|'$.clock.after'|'$.clock.every'|'$.clock.now'|\
-                        '$.command.register'|'$.process.run'|'$.process.spawn'|'$.session.id'|'$.session.messages'|\
-                        '$.state.get'|'$.state.set'|'$.tool.check'|'$.tool.list'|'$.ui.close'|'$.ui.open'|\
-                        '$.ui.resolve'|'$.ui.status'|'$.ui.toast') ;;
+                        '$.agent.list'|'$.agent.register'|'$.agent.spawn'|'$.clock.after'|'$.clock.every'|'$.clock.now'|\
+                        '$.command.register'|'$.process.run'|'$.process.spawn'|'$.prompt.submit'|\
+                        '$.session.append'|'$.session.id'|'$.session.messages'|'$.state.get'|'$.state.set'|\
+                        '$.store.delete'|'$.store.get'|'$.store.keys'|'$.store.set'|'$.tool.check'|'$.tool.list'|\
+                        '$.tool.register'|'$.ui.close'|'$.ui.open'|'$.ui.resolve'|'$.ui.status'|'$.ui.toast') ;;
                         *) printf 'unexpected mod call: %s\n' "$entry" >&2; return 1 ;;
                     esac
                 done
                 ;;
         esac
     done <<< "$output"
-    if ((${#seen[@]} != ${#expected[@]} || hooks != 1 || calls == 0)); then
+    if ((${#seen[@]} != ${#expected[@]} || hooks == 0 || calls == 0)); then
         printf 'missing hook or validation line: %d/%d hooks (%d lines), %d call lines\n' "${#seen[@]}" "${#expected[@]}" "$hooks" "$calls" >&2
         return 1
     fi
@@ -109,7 +115,7 @@ if [[ ${1:-} == --self-test ]]; then
 fi
 
 check_footprint "$output" || { printf '%s\n' "$output" >&2; exit 1; }
-printf 'mod footprint: exact 15 hooks; capability allow-list satisfied\n'
+printf 'mod footprint: exact 20 hooks; capability allow-list satisfied\n'
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/claudex-footprint.XXXXXXXX")
 [[ -n "$scratch" && -d "$scratch" ]] || { printf 'could not allocate isolated config\n' >&2; exit 1; }

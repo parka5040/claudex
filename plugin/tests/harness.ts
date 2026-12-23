@@ -38,7 +38,9 @@ export type Options = {
   check?: { decision: 'allow' | 'ask' | 'deny'; reason?: string }
   storeError?: boolean
   readState?: (key: string) => Promise<void>
+  writeState?: (key: string, value: unknown) => Promise<void>
   readStore?: (key: string) => Promise<void>
+  writeStore?: (key: string) => Promise<void>
   readSession?: () => Promise<void>
   submit?: (text: string) => Promise<{ text: string } | { drop: string }>
 }
@@ -77,8 +79,9 @@ export function harness(on: On, opts: Options): Harness {
     if (opts.readState) await opts.readState(key)
     return { value: state.get(key) ?? { value: undefined, version: 0 } }
   })
-  on('state.set', ($, e) => {
+  on('state.set', async ($, e) => {
     const key = `${e.plugin}:${e.key}`
+    if (opts.writeState) await opts.writeState(key, e.value)
     const prev = state.get(key)
     const version = prev?.version ?? 0
     if (e.ifVersion !== undefined && e.ifVersion !== version) {
@@ -88,7 +91,12 @@ export function harness(on: On, opts: Options): Harness {
     return { value: { isSet: true as const, version: version + 1 } }
   })
   on('store.get', async ($, e) => { if (opts.readStore) await opts.readStore(e.key); return { value: stored.get(e.key) } })
-  on('store.set', ($, e) => { if (opts.storeError) throw new Error('store full'); stored.set(e.key, e.value); return { value: undefined } })
+  on('store.set', async ($, e) => {
+    if (opts.writeStore) await opts.writeStore(e.key)
+    if (opts.storeError) throw new Error('store full')
+    stored.set(e.key, e.value)
+    return { value: undefined }
+  })
   on('store.delete', ($, e) => { stored.delete(e.key); return { value: undefined } })
   on('store.keys', () => ({ value: [...stored.keys()] }))
   on('tool.register', ($, e) => { tools.push(e.name); return { value: { tool: `mcp__claudex__${e.name}` } } })
@@ -108,7 +116,7 @@ export function harness(on: On, opts: Options): Harness {
   on('agent.spawn', async ($, e) => opts.spawn ? opts.spawn(e) : { agentId: e.description, model: e.model ?? 'haiku' })
   on('agent.report', ($, e) => ({ text: e.text }))
   on('turn.complete', ($, e) => ({ text: e.answer }))
-  on('session.append', ($, e) => { appended.push(JSON.stringify(e.message)); return { message: e.message, uuid: 'row' } })
+  on('session.append', ($, e, next) => { appended.push(JSON.stringify(e.message)); return next(e) })
   on('process.spawn', async function* ($, e, next) {
     children.push(e)
     const value = opts.child ? yield* opts.child(e, next.signal) : { code: 0, signal: null }

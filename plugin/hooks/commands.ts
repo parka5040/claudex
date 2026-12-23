@@ -4,7 +4,7 @@ import { WORKERS_PANE } from './panes.tsx'
 import { isCurrent, live, onSessionReady, refreshStatus, syncSessionCurrent } from './session.ts'
 import type { ClaudexStatus } from '../types/index.d.ts'
 
-const usage = 'Usage: /claudex [status|config [KEY VALUE]|login|logout|workers]'
+const usage = 'Usage: /claudex [status|config [KEY VALUE]|login|logout|workers|findings [REVIEW]]'
 const header = 'Key                       Effective                Source  Meaning'
 const loginText = (text: string): CommandRunResult => ({ text, isTextDisplayOnly: true })
 const policyLine = (s: ClaudexStatus, key: string): string =>
@@ -104,7 +104,6 @@ async function showConfig($: EngineInterface, args: string[]): Promise<CommandRu
   return { text: policyLine(after, key) }
 }
 
-// Task 4b can add findings to the same command without a second command.run hook.
 let findings: ((args: string[], open: () => Promise<unknown>) => Promise<CommandRunResult>) | undefined
 export function onFindingsCommand(fn: NonNullable<typeof findings>): void { findings = fn }
 export function registerCommands(on: On): void {

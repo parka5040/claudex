@@ -22,11 +22,20 @@ export type ClaudexFinding = {
   title: string; mechanism: string; evidence: string; fix: string; unverified: boolean
 }
 export type ClaudexVerdict = { stance: 'accepted' | 'rebutted' | 'unresolved'; note: string }
+export type ClaudexDecision = 'claude' | 'gpt'
+export type ClaudexRound = {
+  round: number; agentId: string; settled: boolean; findings: ClaudexFinding[] | null; findings_error: string | null
+  verdicts: Record<string, ClaudexVerdict>; decisions: Record<string, ClaudexDecision>; sent: string[]
+}
+export type ClaudexReview = {
+  id: string; cwd: string; model: string; createdAt: number; active_round: number; running: boolean; rounds: ClaudexRound[]
+}
 
 declare module 'claude-code' {
   interface PluginState {
     claudex: {
       generation: number; on: boolean; status: ClaudexStatus | null; registry: Registry
+      reviews: Record<string, ClaudexReview>; selected: string | null
     }
   }
 }

@@ -1,6 +1,6 @@
 import { atom, read } from 'claude-code'
-import type { EngineInterface, On, Timer } from 'claude-code'
-import type { ClaudexStatus, Registry } from '../types/index.d.ts'
+import type { EngineInterface, On, Timer, ToolSpec } from 'claude-code'
+import type { ClaudexReview, ClaudexStatus, Registry } from '../types/index.d.ts'
 import { parseStatus, statusRequest } from './cli.ts'
 
 const stateKey = { plugin: 'claudex', key: 'registry' } as const
@@ -8,6 +8,11 @@ const registryState = atom(stateKey, { session: '', labels: [], entries: {} })
 export const live = { session: '', token: 0, on: false, status: null as ClaudexStatus | null }
 export type CurrentContext = {
   root: string; cwd: string; session: EngineInterface['session']['id']; now: EngineInterface['clock']['now']
+  registerTool: (spec: ToolSpec) => Promise<unknown>
+  writeReviews: (reviews: Record<string, ClaudexReview>) => Promise<unknown>
+  writeSelected: (id: string | null) => Promise<unknown>
+  getStore: (key: string) => Promise<unknown>; setStore: (key: string, value: unknown) => Promise<unknown>
+  storeKeys: () => Promise<string[]>; deleteStore: (key: string) => Promise<unknown>
   listAgents: EngineInterface['agent']['list']; registerAgent: EngineInterface['agent']['register']
   readRegistry: () => Promise<Registry>; writeRegistry: (registry: Registry) => Promise<unknown>
   refresh: () => Promise<ClaudexStatus>; every: EngineInterface['clock']['every']
@@ -129,14 +134,19 @@ export function registerSession(on: On): void {
     const result = await next(e)
     const ctx: CurrentContext = {
       root: $.plugin.root, cwd: e.cwd, session: () => $.session.id(), now: () => $.clock.now(),
+      registerTool: spec => $.tool.register(spec),
+      writeReviews: reviews => $.state.set({ plugin: 'claudex', key: 'reviews' } as const, reviews),
+      writeSelected: id => $.state.set({ plugin: 'claudex', key: 'selected' } as const, id),
+      getStore: key => $.store.get(key), setStore: (key, value) => $.store.set(key, value),
+      storeKeys: () => $.store.keys(), deleteStore: key => $.store.delete(key),
       listAgents: () => $.agent.list(), registerAgent: spec => $.agent.register(spec),
       readRegistry: () => read($, registryState), writeRegistry: registry => $.state.set(stateKey, registry),
       refresh: () => refreshStatus($), every: (ms, fn) => $.clock.every(ms, fn),
       status: text => { $.ui.status(text) }, toast: text => { $.ui.toast(text) },
     }
     context = ctx
-    await $.command.register({ name: 'claudex', description: 'claudex: status, config, login, logout, workers',
-      argumentHint: '[status|config [KEY VALUE]|login|logout|workers]' })
+    await $.command.register({ name: 'claudex', description: 'claudex: status, config, login, logout, workers, findings',
+      argumentHint: '[status|config [KEY VALUE]|login|logout|workers|findings [REVIEW]]' })
     const id = await $.session.id()
     if (context === ctx) await bootSession(ctx, id, true)
     return result
