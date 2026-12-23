@@ -1,0 +1,351 @@
+#!/bin/bash
+# claudex front end
+set -euo pipefail
+umask 077
+
+config_root() { printf '%s/claudex' "${XDG_CONFIG_HOME:-${HOME:-}/.config}"; }
+CONFIG_FILE="$(config_root)/config"
+if [[ ${CLAUDEX_TEST:-} == 1 && -n ${CLAUDEX_CONFIG_FILE:-} ]]; then
+    CONFIG_FILE=$CLAUDEX_CONFIG_FILE
+fi
+
+die() { local code=$1; shift; printf 'claudex: %s\n' "$*" >&2; exit "$code"; }
+
+# ---- policy -----------------------------------------------------------------
+
+KEYS=(CLAUDEX CLAUDEX_DELEGATION CLAUDEX_ADVERSARY CLAUDEX_TIERS CLAUDEX_DEFAULT_WORKER
+      CLAUDEX_ADVERSARY_MODEL CLAUDEX_MAX_PARALLEL CLAUDEX_WORKER_MODE)
+declare -A CFG=(
+    [CLAUDEX]=on
+    [CLAUDEX_DELEGATION]=on-request
+    [CLAUDEX_ADVERSARY]=on-request
+    [CLAUDEX_TIERS]='luna,terra,sol,astra'
+    [CLAUDEX_DEFAULT_WORKER]=sol
+    [CLAUDEX_ADVERSARY_MODEL]=gpt-astra@xhigh
+    [CLAUDEX_MAX_PARALLEL]=4
+    [CLAUDEX_WORKER_MODE]=edit
+)
+declare -A CFG_SOURCE=()
+for _key in "${KEYS[@]}"; do CFG_SOURCE[$_key]=default; done
+unset _key
+declare -A PATTERN=(
+    [CLAUDEX]='^(on|off)$'
+    [CLAUDEX_DELEGATION]='^(on-request|suggest|auto|off)$'
+    [CLAUDEX_ADVERSARY]='^(on-request|plans|plans\+diffs|off)$'
+    [CLAUDEX_TIERS]='^(luna|terra|sol|astra)(,(luna|terra|sol|astra))*$'
+    [CLAUDEX_DEFAULT_WORKER]='^(luna|terra|sol|astra)$'
+    [CLAUDEX_ADVERSARY_MODEL]='^gpt-(([0-9]+(\.[0-9]+)?-)?(luna|terra|sol|astra))(@(low|medium|high|xhigh|max|ultra|persistent))?$'
+    [CLAUDEX_MAX_PARALLEL]='^([1-9]|1[0-6])$'
+    [CLAUDEX_WORKER_MODE]='^(edit|read)$'
+)
+
+valid() { [[ "$1" =~ ^[A-Z_]+$ && -n "${PATTERN[$1]+x}" && "$2" =~ ${PATTERN[$1]} ]]; }
+
+load_policy() {
+    local line key value number=0 rc=0
+    if [[ -f "$CONFIG_FILE" ]]; then
+        # The file is parsed as data. It is never sourced or evaluated.
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            number=$((number+1))
+            [[ "$line" =~ ^[[:space:]]*(#.*)?$ ]] && continue
+            if [[ "$line" =~ ^([A-Z_]+)=(.*)$ ]]; then
+                key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
+                if valid "$key" "$value"; then
+                    CFG[$key]=$value
+                    CFG_SOURCE[$key]='file'
+                    continue
+                fi
+            fi
+            printf 'claudex: invalid setting in %s:%s\n' "$CONFIG_FILE" "$number" >&2
+            rc=2
+        done < "$CONFIG_FILE" || rc=2
+    fi
+    for key in "${KEYS[@]}"; do
+        if [[ -n "${!key+x}" ]]; then
+            if valid "$key" "${!key}"; then
+                CFG[$key]=${!key}
+                CFG_SOURCE[$key]='env'
+            else
+                printf 'claudex: invalid value for %s\n' "$key" >&2
+                rc=2
+            fi
+        fi
+    done
+    return "$rc"
+}
+
+cmd_config() { local k; for k in "${KEYS[@]}"; do printf '%s=%s\n' "$k" "${CFG[$k]}"; done; }
+
+cmd_set() {
+    [[ $# -eq 2 ]] || die 2 "usage: claudex set KEY VALUE"
+    valid "$1" "$2" || die 2 "invalid key or value"
+    mkdir -p -- "$(dirname -- "$CONFIG_FILE")"
+    local tmp
+    tmp=$(mktemp -- "$CONFIG_FILE.tmp.XXXXXX")
+    { [[ -f "$CONFIG_FILE" ]] && grep -v "^$1=" -- "$CONFIG_FILE" || true; printf '%s=%s\n' "$1" "$2"; } > "$tmp"
+    mv -- "$tmp" "$CONFIG_FILE"
+    printf '%s=%s\n' "$1" "$2"
+}
+
+# ---- helper -----------------------------------------------------------------
+
+# Preserve even trailing newlines in canonical path components.
+canonicalize() { IFS= read -r -d '' "$1" < <(PATH=/usr/bin:/bin realpath -z "$2" -- "$3" 2>/dev/null); }
+
+self_dir() {
+    local script
+    canonicalize script -e "${BASH_SOURCE[0]}" || return 1
+    printf '%s\0' "${script%/*}"
+}
+
+helper_argv() {
+    local dir python name
+    IFS= read -r -d '' dir < <(self_dir) || die 127 "cannot locate claudex front end"
+    [[ -f "$dir/claudex-openai" ]] || die 127 "claudex-openai not found beside claudex"
+    python=$(PATH=/usr/bin:/bin type -P python3) || python=$(type -P python3) || die 127 "python3 not found"
+    local -a allowed=(HOME XDG_CONFIG_HOME XDG_STATE_HOME CLAUDEX_STATE_DIR LANG CLAUDEX_TEST)
+    if [[ ${CLAUDEX_TEST:-} == 1 ]]; then
+        allowed+=(CLAUDEX_TEST_API CLAUDEX_TEST_AUTH CLAUDEX_TEST_BACKOFF)
+    fi
+    if [[ "$1" == login ]]; then
+        allowed+=(DISPLAY WAYLAND_DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR BROWSER)
+    fi
+    HELPER=(/usr/bin/env -i PATH=/usr/bin:/bin)
+    for name in "${allowed[@]}"; do
+        if [[ -v "$name" ]]; then HELPER+=("$name=${!name}"); fi
+    done
+    HELPER+=("$python" -I "$dir/claudex-openai" "$@")
+}
+
+exec_helper() { helper_argv "$@"; exec "${HELPER[@]}"; }
+
+# These probes only read local files. The session hook lowers the bound to stay fast.
+PROBE_SECONDS=5
+helper_probe() {
+    helper_argv "$@"
+    PATH=/usr/bin:/bin timeout -k 0.05s "$PROBE_SECONDS" "${HELPER[@]}" </dev/null
+}
+cached_models() {
+    helper_probe models --cached | jq -ces '
+        select(length == 1) | .[0] | select(.models | type == "object")
+        | select(.source | IN("backend", "cache", "fallback"))
+        | select(all(.models | .luna,.terra,.sol,.astra; .slug | type == "string" and test("^gpt-[a-z0-9.-]+$")))'
+}
+auth_status() {
+    helper_probe auth-status | jq -ces '
+        select(length == 1) | .[0] | select(.state | IN("ok", "none", "expired"))
+        | select(.days_left | type == "number" or type == "null") | {state, days_left}'
+}
+model_line() {
+    jq -r '"models: luna=\(.models.luna.slug // "unavailable") terra=\(.models.terra.slug // "unavailable") sol=\(.models.sol.slug // "unavailable") astra=\(.models.astra.slug // "unavailable")" +
+        (if .source then " (\(.source))" else "" end)' <<< "$1"
+}
+
+cmd_policy_line() {
+    [[ "${CFG[CLAUDEX]}" == on ]] || return 0
+    local models='' login='' suffix='' models_fd login_fd PROBE_SECONDS=0.7
+    exec {models_fd}< <(cached_models 2>/dev/null) {login_fd}< <(auth_status 2>/dev/null)
+    IFS= read -r models <&"$models_fd" || true
+    IFS= read -r login <&"$login_fd" || true
+    exec {models_fd}<&- {login_fd}<&-
+    [[ -z "$models" ]] || suffix=" $(model_line "$models")."
+    # A slow or broken helper says nothing: only a definite answer asks for a sign-in.
+    if [[ -n "$login" && $(jq -r .state <<< "$login") != ok ]]; then
+        suffix+=' ChatGPT sign-in needed: /claudex login.'
+    fi
+    echo "claudex (GPT layer) is ON: delegation=${CFG[CLAUDEX_DELEGATION]} adversary=${CFG[CLAUDEX_ADVERSARY]}" \
+         "tiers=${CFG[CLAUDEX_TIERS]} default_worker=${CFG[CLAUDEX_DEFAULT_WORKER]}" \
+         "adversary_model=${CFG[CLAUDEX_ADVERSARY_MODEL]} max_parallel=${CFG[CLAUDEX_MAX_PARALLEL]}" \
+         "worker_mode=${CFG[CLAUDEX_WORKER_MODE]}." \
+         "What the user says in this conversation overrides these settings. Use GPT only as the claudex:delegating-to-gpt skill describes.$suffix"
+}
+
+cmd_status() {
+    [[ $# -eq 0 || ( $# -eq 1 && "$1" == --json ) ]] || die 2 "usage: claudex status [--json]"
+    local rc=0 models login policy sources key
+    load_policy || rc=$?
+    models=$(cached_models 2>/dev/null) || models=null
+    login=$(auth_status 2>/dev/null) || login='{"state":"none","days_left":null}'
+    if [[ "${1:-}" == --json ]]; then
+        policy=$(cmd_config | jq -Rn '[inputs | split("=") | {(.[0]):.[1]}] | add')
+        sources=$(for key in "${KEYS[@]}"; do printf '%s=%s\n' "$key" "${CFG_SOURCE[$key]}"; done | jq -Rn '[inputs | split("=") | {(.[0]):.[1]}] | add')
+        jq -cn --argjson policy "$policy" --argjson policy_sources "$sources" \
+            --argjson login "$login" --argjson models "$models" '{policy:$policy,policy_sources:$policy_sources,login:$login,models:$models,deprecations:[]}'
+    else
+        cmd_config
+        jq -r '"ChatGPT sign-in: " + (if .state == "ok" then "signed in" +
+            (if .days_left == null then "" else " (\(.days_left) days left)" end)
+            elif .state == "expired" then "expired; run /claudex login" else "not signed in; run /claudex login" end)' <<< "$login"
+        model_line "$models"
+        printf 'Usage: https://chatgpt.com/settings/usage\n'
+    fi
+    return "$rc"
+}
+
+cmd_request() {
+    [[ $# -eq 2 && "$1" == --tier ]] || die 2 "usage: claudex request --tier luna|terra|sol|astra|adversary"
+    [[ "${CFG[CLAUDEX]}" == on ]] || die 10 "claudex is disabled (CLAUDEX=off); not using GPT"
+    local tier=$2 slug
+    case "$tier" in
+        luna|terra|sol|astra) ;;
+        adversary) slug=${CFG[CLAUDEX_ADVERSARY_MODEL]%@*}; tier=${slug##*-} ;;
+        *) die 2 "unknown tier (use luna, terra, sol, astra or adversary)" ;;
+    esac
+    [[ ",${CFG[CLAUDEX_TIERS]}," == *",$tier,"* ]] || die 11 "tier '$tier' is not enabled (CLAUDEX_TIERS=${CFG[CLAUDEX_TIERS]})"
+    exec_helper request
+}
+
+# ---- confinement ------------------------------------------------------------
+
+within() { [[ "$1" == "$2" || "$2" == / || "$1" == "$2/"* ]]; }
+overlap() { within "$1" "$2" || within "$2" "$1"; }
+cred_path() { canonicalize "$1" -m "$(config_root)"; }
+
+cmd_check_cwd() {
+    local mode='' dir='' home cred self plugin
+    while [[ $# -ge 2 ]]; do
+        case "$1" in
+            --cwd) dir=$2 ;;
+            --mode) mode=$2 ;;
+            *) break ;;
+        esac
+        shift 2
+    done
+    [[ $# -eq 0 && ( "$mode" == read || "$mode" == edit ) ]] || die 3 "usage: claudex check-cwd --mode read|edit --cwd DIR"
+    if [[ "$dir" != /* || ! -d "$dir" ]] || ! canonicalize dir -e "$dir"; then
+        die 3 "check-cwd requires an absolute existing directory"
+    fi
+    if [[ "${HOME:-}" != /* ]] || ! canonicalize home -m "$HOME"; then die 3 "cannot resolve HOME"; fi
+    if [[ "$dir" == / ]] || within "$home" "$dir"; then die 3 "check-cwd refuses /, HOME or an ancestor of HOME"; fi
+    cred_path cred || die 3 "cannot resolve credential root"
+    if overlap "$dir" "$cred"; then die 3 "directory overlaps the claudex credential root"; fi
+    if [[ "$mode" == edit ]]; then
+        if ! IFS= read -r -d '' self < <(self_dir) || ! canonicalize plugin -e "$self/.."; then
+            die 3 "cannot resolve plugin root"
+        fi
+        if overlap "$dir" "$plugin"; then die 3 "edit directory overlaps the running claudex plugin"; fi
+    fi
+    printf '%s\n' "$dir"
+}
+
+cmd_resolve() {
+    [[ $# -eq 3 && "$1" == --cwd ]] || die 2 "usage: claudex resolve --cwd DIR PATH"
+    local dir=$2 path=$3 resolved cred
+    [[ "$dir" == /* && -d "$dir" ]] || die 2 "resolve --cwd must be an absolute existing directory"
+    canonicalize dir -e "$dir" || die 2 "cannot resolve directory"
+    [[ "$path" == /* ]] || path="$dir/$path"
+    canonicalize resolved -m "$path" || die 2 "cannot resolve path"
+    cred_path cred || die 2 "cannot resolve credential root"
+    if within "$resolved" "$cred"; then die 3 "PATH resolves inside the claudex credential root"; fi
+    within "$resolved" "$dir" && return 0
+    die 3 "PATH resolves outside DIR"
+}
+
+cmd_sandbox() {
+    local dir='' command='' path=/usr/bin:/bin home caller cred bwrap='' toolchain source
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --cwd)
+                [[ $# -ge 2 && -n "$2" ]] || die 2 "missing value for --cwd"
+                dir=$2; shift 2 ;;
+            --path)
+                [[ $# -ge 2 ]] || die 2 "missing value for --path"
+                path=$2; shift 2 ;;
+            -c)
+                [[ $# -ge 2 ]] || die 2 "missing value for -c"
+                command=$2; shift 2 ;;
+            *) die 2 "unknown option: $1" ;;
+        esac
+    done
+    [[ "$dir" == /* && -d "$dir" ]] || die 2 "sandbox --cwd must be an absolute existing directory"
+    [[ -n "$command" ]] || die 2 "sandbox requires a non-empty command"
+    canonicalize dir -e "$dir" || die 2 "cannot resolve sandbox directory"
+    [[ "${HOME:-}" == /* ]] || die 2 "sandbox requires an absolute HOME"
+    canonicalize home -m "$HOME" || die 2 "cannot resolve HOME"
+    if [[ "$dir" == / ]] || within "$home" "$dir"; then die 2 "sandbox refuses / or an ancestor of HOME"; fi
+    canonicalize caller -e . || die 2 "cannot resolve caller directory"
+    within "$caller" "$dir" || caller=$dir
+    cred_path cred || die 2 "cannot resolve credential root"
+    if [[ ${CLAUDEX_TEST:-} == 1 && -n ${CLAUDEX_BWRAP+x} ]]; then
+        bwrap=$CLAUDEX_BWRAP
+    else
+        for bwrap in /usr/bin/bwrap /bin/bwrap; do
+            [[ ! -x "$bwrap" ]] || break
+        done
+    fi
+    [[ "$bwrap" == /* && -x "$bwrap" ]] || die 126 "bwrap not found; refusing to run unsandboxed"
+
+    local -a args=(--ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run)
+    [[ ! -d /var/run || -L /var/run ]] || args+=(--tmpfs /var/run)
+    args+=(--tmpfs "$home" --setenv PATH "$path")
+    for toolchain in .local/bin .local/lib .cargo .rustup go .cache .npm; do
+        [[ -d "$home/$toolchain" ]] || continue
+        canonicalize source -e "$home/$toolchain" || die 2 "cannot resolve toolchain directory"
+        # A symlinked bind must not expose a second copy outside the credential mask.
+        if [[ "$source" != "$home/$toolchain" ]] && overlap "$source" "$cred"; then continue; fi
+        args+=(--ro-bind "$home/$toolchain" "$home/$toolchain")
+    done
+    args+=(--bind "$dir" "$dir")
+    # Create the mountpoint while the hidden home is still writable.
+    if [[ -d "$cred" ]]; then args+=(--dir "$cred"); fi
+    # A write outside DIR fails loudly instead of landing on a discarded tmpfs.
+    args+=(--remount-ro "$home")
+    if [[ -d "$cred" ]]; then args+=(--tmpfs "$cred" --remount-ro "$cred"); fi
+    args+=(--unshare-all --die-with-parent --new-session --chdir "$caller")
+
+    # bwrap setup errors and a command's exit 1 otherwise look identical. Its status
+    # fd distinguishes them; unlink the backing file before exposing the directory.
+    local status_file status_read status_write line rc=0 started=false exited=false
+    status_file=$(mktemp "${TMPDIR:-/tmp}/claudex-sandbox-status.XXXXXX") || die 126 "cannot create sandbox status; refusing to run unsandboxed"
+    [[ -n "$status_file" && -f "$status_file" ]] || die 126 "missing sandbox status file; refusing to run unsandboxed"
+    # Separate file descriptions keep the reader at the start after bwrap writes.
+    # shellcheck disable=SC2094
+    if ! exec {status_read}< "$status_file" {status_write}> "$status_file"; then
+        rm -f -- "$status_file"
+        die 126 "cannot open sandbox status; refusing to run unsandboxed"
+    fi
+    rm -f -- "$status_file" || die 126 "cannot unlink sandbox status; refusing to run unsandboxed"
+    "$bwrap" "${args[@]}" --json-status-fd "$status_write" -- /bin/bash -c "$command" || rc=$?
+    exec {status_write}>&-
+    while IFS= read -r line <&"$status_read"; do
+        [[ ! "$line" =~ \"child-pid\"[[:space:]]*:[[:space:]]*[0-9]+ ]] || started=true
+        [[ ! "$line" =~ \"exit-code\"[[:space:]]*:[[:space:]]*[0-9]+ ]] || exited=true
+    done
+    exec {status_read}<&-
+    [[ "$started" == true && "$exited" == true ]] || die 126 "bwrap could not start; refusing to run unsandboxed"
+    return "$rc"
+}
+
+usage() {
+    printf '%s\n' 'Usage: claudex config | set KEY VALUE | policy-line | status [--json]' \
+        '       claudex login [--no-browser] | logout | models [--cached] | instructions --cwd DIR' \
+        '       claudex request --tier luna|terra|sol|astra|adversary' \
+        '       claudex check-cwd --mode read|edit --cwd DIR | resolve --cwd DIR PATH' \
+        '       claudex sandbox --cwd DIR [--path PATHVALUE] -c COMMAND' >&2
+    exit 2
+}
+
+main() {
+    [[ $# -ge 1 ]] || usage
+    local cmd=$1; shift
+    case "$cmd" in
+        config|set|policy-line|request|models) load_policy || exit "$?" ;;
+    esac
+    case "$cmd" in
+        config)      cmd_config ;;
+        set)         cmd_set "$@" ;;
+        policy-line) cmd_policy_line ;;
+        status)      cmd_status "$@" ;;
+        check-cwd)   cmd_check_cwd "$@" ;;
+        resolve)     cmd_resolve "$@" ;;
+        sandbox)     cmd_sandbox "$@" ;;
+        request)     cmd_request "$@" ;;
+        login|logout|instructions) exec_helper "$cmd" "$@" ;;
+        models)
+            [[ $# -eq 0 || ( $# -eq 1 && "$1" == --cached ) ]] || die 2 "usage: claudex models [--cached]"
+            if [[ "${CFG[CLAUDEX]}" == off ]]; then set -- --cached; fi
+            exec_helper models "$@" ;;
+        *) usage ;;
+    esac
+}
+main "$@"

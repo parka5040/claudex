@@ -150,7 +150,7 @@ Contracts: C2, C3, C4 (helper side), C8 (framing), C9 (catalog side), C10 (`inst
 Contracts: C1, C2 (launch), C9 (off state), C14. An invalid config line is reported by line number, not content.
 
 - [ ] Keep: policy, `config`, `set`, `policy-line`, `resolve`, `sandbox`. Remove everything about proxies, Codex tokens, jobs, slots, headless runs, steps. The helper is found next to the script after resolving symlinks.
-- [ ] `policy-line` names models from `models --cached` and appends ` ChatGPT sign-in needed: /claudex login.` when `auth-status` is not `ok`. It finishes in under 1 s with no network.
+- [ ] `policy-line` names models from `models --cached` and appends ` ChatGPT sign-in needed: /claudex login.` when `auth-status` definitely answers `none` or `expired`; a slow or broken helper adds nothing. It finishes in under 1 s with no network.
 - [ ] Test C1 with the default and an alternate `XDG_CONFIG_HOME` (one outside home), cwd `/`, home, its parent, the root itself, inside and around it, links into it, and the plugin root in both modes.
 - [ ] Verify: the three scripts pass; `shellcheck` clean if available.
 
