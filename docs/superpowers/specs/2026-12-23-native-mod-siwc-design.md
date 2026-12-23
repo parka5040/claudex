@@ -26,6 +26,7 @@ documented endpoint with claudex's own ChatGPT login. The C proxy, its service, 
 | A `turn.step` hook that throws, returns nothing, or throws after partial output | its registration `.catch` answers; no request reaches Anthropic. A thrown abort is skipped even with `.catch`, so the hook must return normally when cancelled |
 | Order of events | `agent.spawn`'s `next` returns the agent id before that agent's first step, for foreground, background and three parallel Workflow agents. `agent.report` precedes `turn.complete` on completion and follows it when stopped. `turn.complete` fires for Workflow agents |
 | TaskStop on a step's child process | SIGTERM; a descendant in its own session survives |
+| `$.session.cwd()` inside an agent's own `turn.step` or `tool.call` hook | that agent's real directory: plain, worktree-isolated and Workflow agents, isolated or not |
 | Hook budget in this build | 40 s of the hook's own time, 15 s in `.catch` |
 
 Not tested: one model call longer than 10 minutes.
@@ -71,6 +72,8 @@ A `CLAUDEX_MAX_PARALLEL` breach denies the spawn with a message naming the limit
 R8. **A step of an agent claudex started never reaches Anthropic.** If its metadata is lost, it ends
 with a visible claudex error. The main loop and other plugins' agents pass through even when their
 model name starts with `gpt-`: a user may run Claude Code through a gateway of their own.
+One case is outside claudex's reach: when a model is forced on every subagent and a stalled Workflow
+agent is started again by the host, the retry has a new id and no GPT label, so Claude answers it.
 
 R9. **Non-claudex work is untouched:** main-loop and foreign-agent steps, spawns and tool calls pass through.
 
@@ -86,6 +89,7 @@ stops the old proxy, removes its service and the `claudex-proxy` / `claudex-work
 - No fallback when Claude Code turns mods off for the account.
 - No plan-usage display: OpenAI documents no endpoint; link to ChatGPT Settings > Usage.
 - No headless `yolo` mode.
+- With a forced subagent model, a stalled Workflow agent that the host restarts is answered by Claude (R8).
 - Workflow agents: history is what the mod saw (prompt, its own output, tool results as text).
   Hook-injected reminders, images from tool results and compaction are absent; `schema` is not
   supported because Claude Code does not show the mod the output schema.
