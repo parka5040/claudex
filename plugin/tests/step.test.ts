@@ -246,7 +246,7 @@ test('registered id handles the adversary on its pinned model with only read too
   await collect(step($, 'a', 0, 'haiku'))
   const request = h.children[0]!
   expect(request.argv.slice(1)).toEqual(['request', '--tier', 'adversary'])
-  expect(names(body(request.input))).toEqual(['Read', 'Grep', 'SubagentHandback'])
+  expect(names(body(request.input))).toEqual(['Read', 'Grep', 'Glob', 'SubagentHandback'])
   expect(body(request.input).model).toBe('gpt-6.3-astra')
   expect(body(request.input).reasoning.effort).toBe('max')
   expect(body(request.input).input[0].content[0].text).toContain('claudex-findings containing only one JSON array')
